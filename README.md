@@ -1,0 +1,131 @@
+# RealPerson — Agentic World-Model AI Prototype
+
+An experimental, local-first AI organism that replaces the usual *"prompt + RAG chatbot"* loop with a **PyTorch World Model**, **Active Inference multi-step planning**, **persistent procedural Thought Threads**, **temporal memory**, and a **real digital environment** — all runnable on a laptop at **\$0**, with an optional **Runpod QLoRA/DPO** pipeline when you're ready to train your own 7B voice weights.
+
+---
+
+## Architecture
+
+Instead of letting an LLM be the entire brain, **RealPerson** separates cognition from speech:
+
+```mermaid
+flowchart TB
+    U[User / Web UI] --> S[FastAPI Server + Live Dashboard<br/>app/server.py · static/index.html]
+    S --> O[Organism Loop<br/>app/organism.py]
+
+    subgraph BRAIN["Local Subconscious Brain (PyTorch, runs live on CPU)"]
+        E["Sensory Encoder (R^56)<br/>text + time + threads + real vitals"]
+        WM["Ensemble World Model (K=3)<br/>+ learned reward head"]
+        P["3-Step EFE Planner<br/>+ Online A2C RL Policy + Dreamer Replay"]
+        E --> WM --> P
+    end
+
+    subgraph WORLD["Memory & Real Digital Environment"]
+        TH["Thought Threads<br/>open → researched → hypothesized → critiqued → resolved"]
+        ENV["Real Environment<br/>local clock + journal.md + Wikipedia search"]
+        MEM[("Temporal Memory Graph<br/>local_graph (SQLite) / getzep/graphiti")]
+        DS[("Dataset Collector<br/>SFT / DPO JSONL")]
+    end
+
+    O <--> E
+    P -->|chosen action| O
+    O <--> TH
+    O <--> ENV
+    O <--> MEM
+    O --> DS
+    O -->|translates state & memory into speech| LLM[Any OpenAI-Compatible LLM<br/>Gemini / OpenRouter / Ollama / vLLM]
+    DS -.->|offline fine-tuning| LORA[Runpod QLoRA / DPO Trainer<br/>training/train_qlora.py]
+```
+
+### Key Components
+
+| Layer | File | What it actually does |
+|---|---|---|
+| **Sensory Encoder (`R^56`)** | `app/brain/encoder.py` | Encodes text (signed n-gram hashing, zero API calls), cyclical local time, silence duration, semantic novelty, active Thought Thread stage (8 dims), and real vitals (token budget remaining, sleep debt, surprise/curiosity EMAs). |
+| **Ensemble World Model (`K=3`)** | `app/brain/world_model.py` | Three residual MLPs predict `o_{t+1}` from `(o_t, action)` plus a learned reward head. Computes **real Surprise (MSE)** against what happened and **real Epistemic Uncertainty** (ensemble disagreement). Trains online via Adam on every turn and saves to `data/neural_mind.pt`. |
+| **Active Inference + RL Policy** | `app/brain/policy.py` | Plans **3 steps ahead** (`a₁ → a₂ → a₃`) over 6 actions (`listen_wait`, `read_world`, `consolidate_memory`, `reach_out`, `deep_think`, `sleep_replay`). Discounts imagined steps by ensemble disagreement and truncates rollouts when uncertainty spikes. Blends Expected Free Energy (`EFE`) with an online Actor-Critic (`A2C`) policy and performs **Dreamer-style imagination training** during sleep. |
+| **World-Model Health Metrics** | `app/brain/policy.py` | Honest functional checks instead of vibes: **Action Sensitivity**, **Sensitivity SNR**, **Imagined Gain**, and **Real Gain (A/B vs. random probe ticks)**. |
+| **Thought Threads** | `app/threads.py` | Persistent open questions moving through explicit stages (`open → researched → hypothesized → critiqued → resolved`). Resolving a thread writes a conclusion to memory and can supersede older beliefs. |
+| **Real Digital Environment** | `app/environment.py` | Grounds Nora in actual local time, uptime, `data/journal.md`, and real targeted Wikipedia search on her active question — forbidding hallucinated physical rooms or windows. |
+| **Temporal Memory Graph** | `app/memory.py` | Default `local_graph` (SQLite, zero Docker): Episodes → Entities → Temporal Edges (`valid_at` / `invalid_at`) with automatic superseding of changed facts. Includes `GraphitiMemoryAdapter` for upgrading to [`getzep/graphiti`](https://github.com/getzep/graphiti) (Neo4j / FalkorDB). |
+| **Dataset Collector** | `app/dataset.py` | One-click `Good (SFT)` and `Robotic → Fix (DPO)` buttons in the chat UI export `data/training/sft.jsonl` and `data/training/dpo.jsonl`. |
+| **Runpod QLoRA / DPO Trainer** | `training/train_qlora.py` | Ready-to-run 4-bit QLoRA SFT & DPO training script for a temporary 24 GB GPU Pod (e.g. `Qwen2.5-7B-Instruct`). |
+
+---
+
+## Quickstart (\$0 Local Mode)
+
+Requirements: **Python 3.11+** (works smoothly on an 8 GB M1 Mac, zero Docker required).
+
+```bash
+git clone https://github.com/Raimbek-pro/realperson.git
+cd realperson
+
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+cp .env.example .env
+.venv/bin/uvicorn app.server:app --reload --port 8000
+```
+
+Open **http://localhost:8000**.
+
+### Two Brain Modes
+
+1. **`LLM_MODE=local_sim`** (default, zero API keys needed)
+   Runs the full PyTorch World Model, Active Inference planner, Thought Threads, temporal memory, and DPO export using placeholder text replies.
+2. **`LLM_MODE=openai_compat`** (connect a real LLM mouth)
+   Works with **Gemini**, **OpenRouter**, **Groq**, **OpenAI**, **Ollama**, or a **Runpod vLLM** endpoint. Example `.env` for Gemini:
+   ```env
+   LLM_MODE=openai_compat
+   LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+   LLM_API_KEY=YOUR_API_KEY
+   LLM_MODEL=gemini-3.5-flash-lite
+   ```
+   *(Never commit your `.env` file — it is already in `.gitignore`.)*
+
+---
+
+## Things to Try in the Dashboard
+
+1. **Neural habituation:** Send the exact same message 3–4 times in a row, then send something completely unexpected — watch **Surprise (MSE)** drop and spike live.
+2. **Thought Threads:** Click **Force `deep_think`** a couple of times and watch a question move through `open → hypothesized → critiqued` in the **Thought Threads** card.
+3. **Multi-step planning:** Check under each `π(action)` bar to see her **3-step imagined trajectory** and model confidence.
+4. **Dreamer sleep cycle:** Click **Sleep Replay & Export** to replay lived transitions, train the policy inside imagined futures (**Dream Updates**), and export `sft.jsonl` / `dpo.jsonl`.
+5. **Temporal memory revision:** Send `I hate coffee`, then `Actually I love coffee now` — the old fact stays in history marked as superseded.
+
+---
+
+## Upgrading to Real `getzep/graphiti` (Optional)
+
+1. Spin up a free Neo4j AuraDB Free or FalkorDB Cloud instance.
+2. Uncomment `graphiti-core` in `requirements.txt` and install it.
+3. Set `MEMORY_BACKEND=graphiti`, `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` in `.env`.
+
+## Training Your Own 7B Voice Adapter on Runpod (Optional)
+
+Once you've collected 150–300+ clean examples via `Good (SFT)` and `Robotic → Fix (DPO)`:
+
+```bash
+# On a temporary 24 GB Runpod GPU Pod (e.g. RTX 3090 / 4090)
+pip install torch transformers peft trl datasets bitsandbytes accelerate
+
+python training/train_qlora.py --mode sft --data data/training/sft.jsonl --output-dir adapters/nora-sft-v1
+python training/train_qlora.py --mode dpo --data data/training/dpo.jsonl --base-adapter adapters/nora-sft-v1 --output-dir adapters/nora-dpo-v1
+```
+
+Download the small LoRA adapter (~80 MB) and **terminate the Pod** immediately to keep GPU spend minimal.
+
+---
+
+## Tests
+
+```bash
+.venv/bin/pytest -v
+```
+
+Covers online World Model habituation & checkpoint archiving, 3-step uncertainty-discounted rollouts, Dreamer policy updates, emergent Action Sensitivity SNR, temporal graph invalidation, full Thought Thread lifecycle & belief revision, and SFT/DPO JSONL export.
+
+## License
+
+MIT
