@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.brain.credit import WHAMCreditEngine
 from app.brain.encoder import (
     ACTION_NAMES,
     NUM_ACTIONS,
@@ -16,15 +17,17 @@ from app.brain.encoder import (
     P_HAS_ACTIVE,
     P_PROGRESS,
     P_RESOLVED_RECENT,
+    SEMANTIC_DIM,
     V_BUDGET,
     V_MEM_PRESSURE,
     V_SILENCE,
     V_SLEEP_DEBT,
     SensoryEncoder,
 )
+from app.brain.titans_memory import TitansNeuralMemory
 from app.brain.world_model import EnsembleWorldModel
 
-ARCH_VERSION = 2
+ARCH_VERSION = 3
 PLAN_HORIZON = 3          # imagined steps per candidate action
 PLAN_GAMMA = 0.9          # discount for later imagined steps
 UNCERTAINTY_KAPPA = 120.0  # how fast confidence decays with ensemble disagreement
@@ -84,6 +87,8 @@ class NeuralMind:
         self.world_model = EnsembleWorldModel(obs_dim=OBS_DIM, num_actions=NUM_ACTIONS)
         self.policy = ActorCriticNet(obs_dim=OBS_DIM, num_actions=NUM_ACTIONS)
         self.policy_optimizer = torch.optim.Adam(self.policy.parameters(), lr=2e-3)
+        self.titans = TitansNeuralMemory(dim=SEMANTIC_DIM)
+        self.credit = WHAMCreditEngine(obs_dim=OBS_DIM, num_actions=NUM_ACTIONS)
 
         self.recent_semantic_vecs: Deque[List[float]] = deque(maxlen=12)
         self.last_obs: Optional[List[float]] = None
@@ -260,8 +265,10 @@ class NeuralMind:
         decision_mode: str = "planned",
         semantic_embedding: Optional[Sequence[float]] = None,
         human_reward_bonus: float = 0.0,
+        thread_resolved: bool = False,
+        user_engaged: bool = False,
     ) -> Dict[str, Any]:
-        """Encode what actually happened, measure surprise vs prediction, update World Model + Policy."""
+        """Encode observation, update Titans test-time memory, probe WHAM causal ladder, and update WM + Policy."""
         self.record_token_spend(token_cost)
         self.embedding_mode = "dense" if (semantic_embedding is not None and len(semantic_embedding) > 0) else "hash"
         obs_next, sem_vec, novelty = self.encoder.encode(
@@ -280,12 +287,17 @@ class NeuralMind:
         )
         self.recent_semantic_vecs.append(sem_vec)
 
+        # Titans test-time neural memory update (live surprise-gradient + momentum + adaptive decay)
+        titans_step = self.titans.retrieve_and_memorize(sem_vec)
+
         obs_t = obs_before if obs_before is not None else self.last_obs
         surprise = 0.0
         epistemic = 0.0
         wm_loss = self.world_model.last_loss
         reward = 0.0
         progress_reward = 0.0
+        causal_probe: Dict[str, float] = {"i1_surprise": 0.0, "i2_affordance": 0.0, "i3_counterfactual": 0.0, "replay_priority": 0.1}
+        credit_info: Dict[str, Any] = {}
 
         if obs_t is not None:
             prev_surprise = self.surprise_ema
@@ -294,7 +306,6 @@ class NeuralMind:
             learning_progress = max(-0.5, min(0.5, (prev_surprise - surprise) * 4.0))
             cost_penalty = (token_cost / float(self.token_budget)) * 8.0
             homeo_penalty = max(0.0, sleep_debt - 0.7) * 0.4 + max(0.0, 0.15 - self.budget_remaining) * 0.8
-            # Real procedural progress: her own thought actually moved forward / got resolved
             progress_reward = (
                 0.3 * max(0.0, obs_next[P_PROGRESS] - obs_t[P_PROGRESS])
                 + 1.2 * max(0.0, obs_next[P_RESOLVED_RECENT] - obs_t[P_RESOLVED_RECENT])
@@ -310,9 +321,52 @@ class NeuralMind:
                 5,
             )
 
-            self.world_model.add_transition(obs_t, action_idx, reward, obs_next)
+            # WHAM causal ladder probe (I_1 Seeing, I_2 Doing/Affordance, I_3 Counterfactual)
+            with torch.no_grad():
+                o_t_tensor = torch.tensor([obs_t], dtype=torch.float32)
+                o_next_tensor = torch.tensor([obs_next], dtype=torch.float32)
+                logits_t, v_t_val = self.policy(o_t_tensor)
+                _, v_next_val = self.policy(o_next_tensor)
+                pi_probs = F.softmax(logits_t[0], dim=-1).tolist()
+                v_t_f = float(self.credit.fused_value(o_t_tensor, v_t_val)[0].item())
+                v_next_f = float(self.credit.fused_value(o_next_tensor, v_next_val)[0].item())
+                td_adv = reward + 0.92 * v_next_f - v_t_f
+                value_drop = v_next_f - v_t_f
+
+            causal_probe = self.credit.probe_causal_ladder(
+                world_model=self.world_model,
+                critic_fn=lambda x: self.policy(x)[1],
+                obs_t=obs_t,
+                policy_probs=pi_probs,
+                chosen_action=action_idx,
+                surprise_i1=surprise,
+            )
+
+            credit_info = self.credit.record_step_and_assign_credit(
+                obs_t=obs_t,
+                action_idx=action_idx,
+                policy_probs=pi_probs,
+                step_reward=reward,
+                td_advantage=td_adv,
+                value_drop=value_drop,
+                surprise_i1=surprise,
+                surprise_ema=self.surprise_ema,
+                affordance_i2=causal_probe["i2_affordance"],
+                thread_resolved=thread_resolved,
+                user_engaged=user_engaged,
+            )
+
+            self.world_model.add_transition(
+                obs_t, action_idx, reward, obs_next, priority=causal_probe["replay_priority"]
+            )
             wm_loss = self.world_model.train_step(batch_size=16, steps=2)
-            self._update_actor_critic(obs_t, action_idx, reward, obs_next)
+            self._update_actor_critic(
+                obs_t,
+                action_idx,
+                reward,
+                obs_next,
+                shaped_advantage=credit_info.get("shaped_advantage"),
+            )
 
             self.surprise_ema = 0.8 * self.surprise_ema + 0.2 * surprise
             self.epistemic_ema = 0.8 * self.epistemic_ema + 0.2 * epistemic
@@ -330,6 +384,8 @@ class NeuralMind:
                     "wm_loss": round(wm_loss, 5),
                     "novelty": round(novelty, 4),
                     "progress_reward": round(progress_reward, 4),
+                    "i2_affordance": causal_probe["i2_affordance"],
+                    "titans_surprise": titans_step["associative_surprise"],
                     "action": ACTION_NAMES[action_idx],
                     "mode": decision_mode,
                 }
@@ -347,18 +403,33 @@ class NeuralMind:
             "reward": reward,
             "progress_reward": round(progress_reward, 4),
             "wm_loss": round(wm_loss, 5),
+            "titans": titans_step,
+            "causal": causal_probe,
+            "credit": credit_info,
         }
 
-    def _update_actor_critic(self, obs_t: List[float], action_idx: int, reward: float, obs_next: List[float]) -> None:
+    def _update_actor_critic(
+        self,
+        obs_t: List[float],
+        action_idx: int,
+        reward: float,
+        obs_next: List[float],
+        shaped_advantage: Optional[float] = None,
+    ) -> None:
         o_t = torch.tensor(obs_t, dtype=torch.float32).unsqueeze(0)
         o_next = torch.tensor(obs_next, dtype=torch.float32).unsqueeze(0)
 
         logits, v_t = self.policy(o_t)
         with torch.no_grad():
             _, v_next = self.policy(o_next)
-            td_target = torch.tensor([reward], dtype=torch.float32) + 0.92 * v_next
+            v_next_fused = self.credit.fused_value(o_next, v_next)
+            td_target = torch.tensor([reward], dtype=torch.float32) + 0.92 * v_next_fused
 
-        advantage = td_target - v_t
+        advantage = (
+            torch.tensor([float(shaped_advantage)], dtype=torch.float32)
+            if shaped_advantage is not None
+            else (td_target - v_t)
+        )
         log_probs = F.log_softmax(logits, dim=-1)
         probs = F.softmax(logits, dim=-1)
         entropy = -(probs * log_probs).sum(dim=-1).mean()
@@ -389,9 +460,11 @@ class NeuralMind:
         r = max(-1.0, min(1.0, float(reward_delta)))
 
         if o_t is not None and o_next is not None:
-            self.world_model.add_transition(o_t, act, r, o_next)
+            self.world_model.add_transition(o_t, act, r, o_next, priority=1.5)
             self.world_model.train_step(batch_size=16, steps=1)
             self._update_actor_critic(o_t, act, r, o_next)
+            if r < 0:
+                self.credit.register_focal_dpo_repair(o_t, act)
 
         self.human_feedback_updates += 1
         self.human_reward_ema = round(0.75 * self.human_reward_ema + 0.25 * r, 5)
@@ -428,7 +501,8 @@ class NeuralMind:
         if len(pool) < 2:
             return {"imagined_transitions": 0}
 
-        starts = [random.choice(pool).next_obs for _ in range(n_starts)]
+        # WHAM prioritized dream starts: sample around causal bottleneck states, not boring routine steps
+        starts = [t.next_obs for t in self.world_model.sample_prioritized(n_starts)]
         obs = torch.tensor(starts, dtype=torch.float32)
         loss_total = torch.tensor(0.0)
         imagined_rewards: List[float] = []
@@ -570,6 +644,8 @@ class NeuralMind:
             "state_value": dist["state_value"],
             "last_plan": self.last_plan,
             "health": self.world_model_health(),
+            "titans": self.titans.telemetry(),
+            "credit": self.credit.telemetry(),
             "reset_note": self.reset_note,
             "history": list(self.history)[-20:],
         }
@@ -582,6 +658,8 @@ class NeuralMind:
                 "obs_dim": OBS_DIM,
                 "world_model": self.world_model.state_dict(),
                 "policy": self.policy.state_dict(),
+                "titans": self.titans.state_dict(),
+                "credit": self.credit.state_dict(),
                 "tokens_spent": self.tokens_spent,
                 "surprise_ema": self.surprise_ema,
                 "epistemic_ema": self.epistemic_ema,
@@ -617,7 +695,7 @@ class NeuralMind:
             self.reset_note = f"could not read checkpoint ({exc}); starting fresh"
             return
 
-        if ckpt.get("arch_version", 1) != ARCH_VERSION or ckpt.get("obs_dim") != OBS_DIM:
+        if ckpt.get("obs_dim") != OBS_DIM:
             old_version = ckpt.get("arch_version", 1)
             archive = self.checkpoint_path.with_name(f"{self.checkpoint_path.stem}.v{old_version}.bak.pt")
             self.checkpoint_path.rename(archive)
@@ -628,6 +706,10 @@ class NeuralMind:
         try:
             self.world_model.load_state_dict(ckpt["world_model"])
             self.policy.load_state_dict(ckpt["policy"])
+            if "titans" in ckpt:
+                self.titans.load_state_dict(ckpt["titans"])
+            if "credit" in ckpt:
+                self.credit.load_state_dict(ckpt["credit"])
             self.tokens_spent = int(ckpt.get("tokens_spent", 0))
             self.surprise_ema = float(ckpt.get("surprise_ema", 0.08))
             self.epistemic_ema = float(ckpt.get("epistemic_ema", 0.02))

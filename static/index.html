@@ -129,7 +129,17 @@
       </div>
 
       <div class="card">
-        <h3>Thought Threads <span id="threadCount" style="text-transform:none;"></span></h3>
+        <h3>WHAM Causal Credit &amp; Titans Memory <span id="creditLabel" style="color:var(--purple);text-transform:none;"></span></h3>
+        <div class="metrics-grid" id="v3Grid"></div>
+      </div>
+
+      <div class="card">
+        <h3>Two-Timescale Psychology (OCEAN &amp; Affect) <span id="psychLabel" style="color:var(--green);text-transform:none;"></span></h3>
+        <div class="metrics-grid" id="psychGrid"></div>
+      </div>
+
+      <div class="card">
+        <h3>Thought Threads (MAP-Elites QD) <span id="threadCount" style="text-transform:none;"></span></h3>
         <div class="list" id="threadsBox" style="max-height:260px"></div>
       </div>
 
@@ -182,7 +192,9 @@
 
       renderNeural(data.neural);
       renderHealth(data.neural);
-      renderThreads(data.threads || []);
+      renderV3(data.neural, data.qd_archive || {});
+      renderPsych(data.psychology || {});
+      renderThreads(data.threads || [], data.qd_archive || {});
       renderLessons(data.style_lessons || []);
       renderTicks(data.ticks);
       renderJournal(data.journal || []);
@@ -237,10 +249,38 @@
         : (n.reset_note ? escapeHtml(n.reset_note) : "no plan yet");
     }
 
+    function renderV3(n, qd) {
+      const c = n.credit || {};
+      const t = n.titans || {};
+      document.getElementById("creditLabel").textContent = `Bottlenecks: ${c.bottleneck_count || 0} · Yield: ${qd.yield || 0}`;
+      document.getElementById("v3Grid").innerHTML = `
+        <div class="metric"><div class="k">WHAM I2 Afford</div><div class="v">${(c.i2_affordance || 0).toFixed(4)}</div></div>
+        <div class="metric"><div class="k">LHCA Hindsight ρ</div><div class="v">${(c.lhca_rho || 1).toFixed(2)}</div></div>
+        <div class="metric"><div class="k">Titans Mem Loss</div><div class="v">${(t.associative_surprise || 0).toFixed(4)}</div></div>
+        <div class="metric"><div class="k">BN Critic Upd</div><div class="v">${c.bn_critic_updates || 0}</div></div>
+        <div class="metric"><div class="k">QD Coverage</div><div class="v">${Math.round((qd.coverage || 0)*100)}% (${qd.rejected_echoes || 0} cut)</div></div>
+        <div class="metric"><div class="k">Focal Repairs</div><div class="v">${c.focal_repairs || 0}</div></div>
+      `;
+    }
+
+    function renderPsych(p) {
+      const a = p.affect || {};
+      const o = p.ocean || {};
+      document.getElementById("psychLabel").textContent = `v${p.version || 1} · ${a.last_appraisal || "steady"}`;
+      document.getElementById("psychGrid").innerHTML = `
+        <div class="metric"><div class="k">Valence / Arousal</div><div class="v">${(a.valence || 0).toFixed(2)} / ${(a.arousal || 0).toFixed(2)}</div></div>
+        <div class="metric"><div class="k">Stability (Elder)</div><div class="v">${(p.stability_index || 1).toFixed(3)}</div></div>
+        <div class="metric"><div class="k">Self-Monitor</div><div class="v">${p.monitor_interventions || 0} fixes</div></div>
+        <div class="metric"><div class="k">O / C / E</div><div class="v">${(o.openness||0).toFixed(2)}/${(o.conscientiousness||0).toFixed(2)}/${(o.extraversion||0).toFixed(2)}</div></div>
+        <div class="metric"><div class="k">A / N</div><div class="v">${(o.agreeableness||0).toFixed(2)} / ${(o.neuroticism||0).toFixed(2)}</div></div>
+        <div class="metric"><div class="k">Rule B Evolutions</div><div class="v">${p.trait_updates || 0}</div></div>
+      `;
+    }
+
     const STAGE_ORDER = ["open", "researched", "hypothesized", "critiqued", "resolved"];
-    function renderThreads(threads) {
+    function renderThreads(threads, qd) {
       const open = threads.filter(t => t.status === "open").length;
-      document.getElementById("threadCount").textContent = `${open} open · ${threads.length} recent`;
+      document.getElementById("threadCount").textContent = `${open} open · Yield ${qd.yield || 0} · ${qd.cells_occupied || 0}/${qd.cells_total || 8} cells`;
       const box = document.getElementById("threadsBox");
       if (!threads.length) {
         box.innerHTML = `<div class="item" style="color:var(--muted)">No thought threads yet. A deep_think tick (or a surprising message) spawns her first open question.</div>`;

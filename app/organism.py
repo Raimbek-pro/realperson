@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from app.agm import AGMBeliefReviser, generate_semantic_foresight
 from app.brain import ACTION_NAMES, NeuralMind
 from app.brain.encoder import ACTION_TO_IDX
 from app.config import Settings
@@ -21,18 +22,21 @@ from app.environment import (
 )
 from app.llm import LLMClient
 from app.memory import BaseTemporalMemory, GraphitiMemoryAdapter, LocalTemporalGraph
+from app.psychology import PsychologyEngine
 from app.threads import ThreadStore
 
 
 class Organism:
-    """Agentic World-Model Organism.
+    """RealPerson v3 Cognitive Architecture.
 
-    - Neural mind: real dense semantic embeddings -> ensemble world model -> 3-step Active Inference
-      planning -> A2C RL policy trained on intrinsic + human engagement rewards + Dreamer sleep
-    - Procedural world: persistent Thought Threads (open -> researched -> hypothesized -> critiqued -> resolved)
-    - Temporal Knowledge Graph: real getzep/graphiti (embedded RelateDriver or Neo4j) or local_graph
-    - Smart DPO: distills immediate behavioral Style Lessons from every user correction
-    - Language cortex (LLM): translates internal state, style lessons, and memory into natural speech
+    Integrates:
+    - Titans test-time neural memory (live surprise-gradient + momentum + adaptive decay)
+    - WHAM causal ladder (I_1, I_2 affordance, I_3 counterfactual) + Bottleneck Critic V_chi + prioritized replay
+    - LHCA hindsight credit + GACA granularity gate + FocalRL repair nodes
+    - MAP-Elites / IDEAgent Quality-Diversity Thought Archive (kills echo loops, tracks Yield)
+    - MACAA AGM Belief Revision (Expand / Contract / Revise) + Internalizing-the-Future semantic foresight
+    - Two-Timescale Psychology (PersonaForge OCEAN + Feeling-First/PMM Valence-Arousal + StableMind Rule B + Self-Monitor)
+    - Real getzep/graphiti (embedded RelateDriver or Neo4j) + Smart DPO Style Lessons
     """
 
     def __init__(self, settings: Settings):
@@ -44,6 +48,8 @@ class Organism:
         self.drive_store = DriveStore(self.data_dir / "drives.db")
         self.dataset_store = DatasetStore(self.data_dir / "dataset.db")
         self.threads = ThreadStore(self.data_dir / "threads.db")
+        self.agm = AGMBeliefReviser(self.data_dir / "agm_audit.db")
+        self.psych = PsychologyEngine(self.data_dir / "psychology.db")
         self.llm = LLMClient(settings)
         self.memory: BaseTemporalMemory = self._init_memory(settings)
         self.mind = NeuralMind(self.data_dir / "neural_mind.pt")
@@ -164,9 +170,11 @@ class Organism:
 
     def _thread_block(self) -> str:
         active = self.threads.active()
-        lines = ["Your own train of thought (real, persistent across ticks — this is what you're actually thinking about):"]
+        lines = ["Your own train of thought (MAP-Elites Quality-Diversity Archive — persistent across ticks):"]
         if active:
-            lines.append(f"- Active question: \"{active['question']}\" (stage: {active['stage']})")
+            lines.append(
+                f"- Active question: \"{active['question']}\" (stage: {active['stage']}, cell: {active['niche']}/{active['abstraction']})"
+            )
             if active["hypothesis"]:
                 lines.append(f"  - Current hypothesis: {active['hypothesis']}")
             if active["critique"]:
@@ -187,7 +195,7 @@ class Organism:
         lessons = self.dataset_store.active_style_lessons(limit=5)
         if not lessons:
             return ""
-        lines = ["Direct style lessons learned from the user's corrections (FOLLOW THESE IMMEDIATELY):"]
+        lines = ["Direct style lessons learned from the user's corrections (FOLLOW THESE STRICTLY):"]
         for item in lessons:
             avoid = f" (Avoid: {item['avoid']})" if item.get("avoid") else ""
             lines.append(f"- {item['lesson']}{avoid}")
@@ -218,27 +226,28 @@ class Organism:
         tel = self.mind.telemetry()
         surprise = neural_step["surprise"] if neural_step else tel["surprise"]
         epistemic = neural_step["epistemic"] if neural_step else tel["epistemic"]
+        credit = tel.get("credit", {})
+        titans = tel.get("titans", {})
         plan = tel.get("last_plan") or {}
         plan_line = (
-            f"- Your current plan (imagined trajectory): {' -> '.join(plan['trajectory'])} "
-            f"(model confidence {plan.get('confidence', 0):.2f})\n"
+            f"- Current 3-step plan: {' -> '.join(plan['trajectory'])} (conf {plan.get('confidence', 0):.2f})\n"
             if plan.get("trajectory")
             else ""
         )
         return (
             f"You are {self.name}. {self.persona.get('core_identity', '')}\n\n"
             f"Voice rules:\n{rules}\n\n"
+            f"{self.psych.prompt_block()}\n"
             f"{self._style_lessons_block()}"
             f"{env_block}\n"
             f"{self._thread_block()}\n"
-            f"Real Neural World-Model Telemetry (your actual cognitive state — let it color your tone; don't recite numbers unless asked):\n"
-            f"- Current mood: {tel['state_label']}\n"
-            f"- Semantic sensor: {tel['embedding_mode']} embeddings\n"
-            f"- Prediction surprise (MSE): {surprise:.4f} (EMA {tel['surprise_ema']:.4f})\n"
-            f"- Epistemic curiosity (ensemble disagreement): {epistemic:.5f}\n"
-            f"- Real compute budget remaining: {tel['budget_remaining'] * 100:.1f}%\n"
+            f"Real Neural World-Model v3 Telemetry (color your tone naturally; don't recite raw numbers unless asked):\n"
+            f"- Current cognitive state: {tel['state_label']} ({tel['embedding_mode']} embeddings)\n"
+            f"- WHAM causal signals: I1 surprise={surprise:.4f}, I2 affordance={credit.get('i2_affordance', 0):.4f}, I3 counterfactual={credit.get('i3_counterfactual', 0):.4f}\n"
+            f"- Titans fast-weight surprise: {titans.get('associative_surprise', 0):.4f} (updates={titans.get('updates', 0)})\n"
+            f"- Epistemic curiosity: {epistemic:.5f} | Real compute budget left: {tel['budget_remaining'] * 100:.1f}%\n"
             f"{plan_line}"
-            f"- World-model updates: {tel['wm_updates']} (dreamed: {tel['dream_updates']}, human RL: {tel['human_feedback_updates']})\n\n"
+            f"- Updates: WM={tel['wm_updates']}, Policy={tel['policy_updates']}, Dream={tel['dream_updates']}, Bottlenecks={credit.get('bottleneck_count', 0)}\n\n"
             f"Active memories:\n{active_block}"
             f"{hist_block}\n"
         )
@@ -256,7 +265,6 @@ class Organism:
             line = re.sub(r"^(question|open question|q)\s*[:\-]\s*", "", line, flags=re.I).strip("\"' ")
             if len(line) >= 8:
                 if len(line) > 320:
-                    # Trim cleanly at a word boundary instead of chopping mid-word
                     line = line[:320].rsplit(" ", 1)[0].rstrip(" ,;:-")
                 return line if line.endswith("?") else line.rstrip(".!") + "?"
         return ""
@@ -264,6 +272,7 @@ class Organism:
     async def _spawn_thread(
         self, system_prompt: str, out: dict[str, Any], origin: str = "self", trigger_text: str = ""
     ) -> dict[str, Any]:
+        stepping_hint = self.threads.next_stepping_stone_hint()
         if trigger_text:
             prompt = (
                 f"[AUTONOMOUS_ACTION: spawn_question] The user's message just surprised your world model: \"{trigger_text}\". "
@@ -271,16 +280,32 @@ class Organism:
             )
         else:
             prompt = (
-                "[AUTONOMOUS_ACTION: spawn_question] Look at what has actually surprised you recently (journal, readings, "
-                "memories, conversations above). Form ONE concise open question (under 25 words) you genuinely want to work out over the "
-                "next few hours. Reply with only the question."
+                "[AUTONOMOUS_ACTION: spawn_question] Look at your recent journal, readings, and memories. "
+                f"To avoid echo loops, steer toward this under-explored MAP-Elites niche — {stepping_hint}. "
+                "Form ONE concise, genuinely distinct open question (under 25 words). Reply with only the question."
             )
-        question = self._clean_question(await self._think(system_prompt, prompt, out, temperature=0.8))
+        question = self._clean_question(await self._think(system_prompt, prompt, out, temperature=0.85))
         if not question:
             out["thought"] = "tried to form a real question, but nothing concrete came up yet."
             return out
-        thread = self.threads.create(question, origin=origin)
-        out["thought"] = f"new open question I want to work out: {question}"
+
+        # IDEAgent lineage anti-echo gate
+        q_emb = await self.llm.embed(question)
+        div = self.threads.check_diversity(question, embedding=q_emb, threshold=0.78)
+        if not div["accepted"]:
+            self.threads.record_rejected(
+                question,
+                reason=f"echo_rejected (sim={div['max_similarity']} to '{div['closest_question'][:60]}')",
+                embedding=q_emb,
+            )
+            out["thought"] = (
+                f"caught myself echoing an old question (similarity {div['max_similarity']:.2f}); rejected it to avoid looping."
+            )
+            out["thread_event"] = "echo_rejected"
+            return out
+
+        thread = self.threads.create(question, origin=origin, embedding=q_emb)
+        out["thought"] = f"new open question [{thread['niche']}/{thread['abstraction']}]: {question}"
         out["thread_event"] = "spawned"
         out["salience"] = 0.65
         append_journal(self.data_dir, f"thread#{thread['id']}:spawned", question)
@@ -289,45 +314,55 @@ class Organism:
     async def _conclude_thread(self, thread: dict[str, Any], system_prompt: str, out: dict[str, Any]) -> dict[str, Any]:
         q_emb = await self.llm.embed(thread["question"])
         related = await self.memory.search(thread["question"], limit=8, query_embedding=q_emb)
-        # Allow belief revision on both local_graph (subject==Nora) and Graphiti (facts mentioning Nora/belief)
         candidates = [f for f in related if f.invalid_at is None][:4]
-        cand_block = "\n".join(f"[{i + 1}] {f.fact_text}" for i, f in enumerate(candidates)) or "(none)"
-        prompt = (
-            f"[AUTONOMOUS_ACTION: conclude] Question: \"{thread['question']}\"\n"
-            f"Hypothesis: {thread['hypothesis'] or '(none)'}\n"
-            f"Your self-critique: {thread['critique'] or '(none)'}\n"
-            f"{self._notes_text(thread)}"
-            f"Your existing beliefs that might be related:\n{cand_block}\n\n"
-            "Write your revised conclusion in 1-2 sentences, taking the critique seriously. Then on a final separate line "
-            "write 'SUPERSEDES: <number>' if this conclusion replaces one of those beliefs, or 'SUPERSEDES: none'."
-        )
-        raw = await self._think(system_prompt, prompt, out, temperature=0.5)
-        match = re.search(r"SUPERSEDES:\s*(\d+|none)", raw, re.I)
-        conclusion = (raw[: match.start()] if match else raw).strip() or raw.strip()
 
-        superseded = None
-        if match and match.group(1).isdigit():
-            idx = int(match.group(1)) - 1
+        # MACAA AGM Belief Revision (Expand / Contract / Revise)
+        agm_res = await self.agm.evaluate_and_revise(
+            llm=self.llm,
+            system_prompt=system_prompt,
+            thread=thread,
+            candidate_facts=candidates,
+        )
+        conclusion = agm_res["claim"]
+        status = agm_res["evidence_status"]
+        conf = agm_res["confidence"]
+        sup_idx = agm_res["supersedes_index"]
+
+        superseded = ""
+        if sup_idx is not None:
+            idx = sup_idx - 1
             if 0 <= idx < len(candidates) and await self.memory.invalidate_fact(candidates[idx].id):
                 superseded = candidates[idx].fact_text
 
-        self.threads.update(thread["id"], conclusion=conclusion, status="resolved", resolved_at=time.time())
+        self.agm.log_audit(
+            thread_id=thread["id"],
+            question=thread["question"],
+            claim=conclusion,
+            evidence_status=status,
+            confidence=conf,
+            operation=agm_res["operation"],
+            superseded_fact=superseded,
+            trace=agm_res["trace"],
+        )
+
+        self.threads.update(thread["id"], conclusion=f"[{status}, conf={conf:.2f}] {conclusion}", status="resolved", resolved_at=time.time())
         out["facts"] = [
             {
                 "subject": self.name,
-                "relation": "concluded",
+                "relation": f"concluded_{status}",
                 "obj": thread["question"][:80],
-                "fact_text": f"{self.name} concluded on '{thread['question']}': {conclusion}",
-                "salience": 0.88,
+                "fact_text": f"{self.name} concluded [{status}, conf={conf:.2f}] on '{thread['question']}': {conclusion}",
+                "salience": min(0.95, 0.55 + 0.4 * conf),
                 "exclusive": False,
             }
         ]
-        out["thought"] = f"worked it through — {conclusion}" + (
-            f" (this replaces my old belief: {superseded})" if superseded else ""
+        out["thought"] = (
+            f"AGM {agm_res['operation']} [{status}, conf={conf:.2f}] — {conclusion}"
+            + (f" (replaces old belief: {superseded})" if superseded else "")
         )
         out["thread_event"] = "resolved"
         out["salience"] = 0.85
-        append_journal(self.data_dir, f"thread#{thread['id']}:resolved", out["thought"])
+        append_journal(self.data_dir, f"thread#{thread['id']}:agm_{status}", out["thought"])
         return out
 
     # ------------------------------------------------------------------ actions
@@ -345,11 +380,13 @@ class Organism:
             dream: dict[str, Any] = {}
             for _ in range(3):
                 dream = self.mind.dream_train()
+            evolved = self.psych.force_reflection_epoch()
             self.last_sleep_at = time.time()
             self.episodes_since_sleep = 0
+            trait_note = f"; StableMind traits updated: {', '.join(evolved)}" if evolved else ""
             out["thought"] = (
-                f"ran offline replay (world-model loss {wm_loss:.4f}) and dreamed "
-                f"{dream.get('imagined_transitions', 0)} imagined steps to train my policy; sleep debt cleared."
+                f"ran prioritized replay (WM loss {wm_loss:.4f}) and dreamed "
+                f"{dream.get('imagined_transitions', 0)} bottleneck-weighted steps{trait_note}."
             )
             append_journal(self.data_dir, "sleep_replay", out["thought"])
             return out
@@ -362,7 +399,7 @@ class Organism:
                 text = await self._think(
                     system_prompt,
                     f"[AUTONOMOUS_ACTION: hypothesize] Your open question: \"{q}\".\n{self._notes_text(active)}"
-                    "Propose your best tentative answer in 1-2 honest sentences. Mark uncertainty where it exists.",
+                    "Propose your best tentative answer in 1-2 honest, plain sentences. Avoid repetitive poetic jargon.",
                     out,
                 )
                 self.threads.update(active["id"], hypothesis=text, stage="hypothesized")
@@ -372,8 +409,7 @@ class Organism:
                 text = await self._think(
                     system_prompt,
                     f"[AUTONOMOUS_ACTION: critique] Question: \"{q}\"\nYour hypothesis: {active['hypothesis']}\n"
-                    "Attack it honestly: what's the strongest objection, counterexample, or evidence that would prove it "
-                    "wrong? 1-2 sentences.",
+                    "Attack it honestly: what's the strongest concrete counterexample or evidence that would prove it wrong? 1-2 sentences.",
                     out,
                 )
                 self.threads.update(active["id"], critique=text, stage="critiqued")
@@ -383,12 +419,12 @@ class Organism:
                 text = await self._think(
                     system_prompt,
                     f"[AUTONOMOUS_ACTION: deep_think] Still on \"{q}\". Hypothesis: {active['hypothesis']}\n"
-                    f"Critique: {active['critique']}\nDoes the critique break the hypothesis or just refine it? 1-2 sentences.",
+                    f"Critique: {active['critique']}\nDoes the critique break the hypothesis or refine it? 1-2 sentences.",
                     out,
                 )
                 self.threads.add_note(active["id"], f"reflection: {text}")
                 out["thread_event"] = "reflected"
-                out["thought"] = f"still turning over \"{q}\": {text}"
+                out["thought"] = f"turning over \"{q}\": {text}"
             out["salience"] = 0.6
             append_journal(self.data_dir, f"thread#{active['id']}:{out['thread_event']}", text)
             return out
@@ -402,7 +438,7 @@ class Organism:
                         f"[AUTONOMOUS_ACTION: research_thread] Your open question: \"{active['question']}\".\n"
                         f"You looked it up (search: '{item['query']}') and read a real Wikipedia summary:\n"
                         f"Title: {item['title']}\nSummary: {item['extract']}\n\n"
-                        "In 1-2 sentences: what does this actually tell you about your question (or why it doesn't help)?",
+                        "In 1-2 concrete sentences: what real fact here helps answer or challenge your question?",
                         out,
                     )
                     self.threads.add_note(active["id"], f"[{item['title']}] {text}")
@@ -416,17 +452,17 @@ class Organism:
                             "relation": "read_about",
                             "obj": item["title"],
                             "fact_text": f"{self.name} read about {item['title']} while researching '{active['question']}': {text[:120]}",
-                            "salience": 0.72,
+                            "salience": 0.74,
                             "exclusive": False,
                         }
                     ]
-                    out["salience"] = 0.65
+                    out["salience"] = 0.68
                     append_journal(self.data_dir, f"thread#{active['id']}:read:{item['title']}", text)
                 else:
                     text = await self._think(
                         system_prompt,
                         f"[AUTONOMOUS_ACTION: research_thread] You tried to research \"{active['question']}\" but couldn't "
-                        "reach any external source. In one sentence, note what specifically you'd need to find out.",
+                        "reach any external source. In one sentence, note what concrete evidence you'd need.",
                         out,
                     )
                     self.threads.add_note(active["id"], f"unresolved lookup: {text}")
@@ -438,7 +474,7 @@ class Organism:
             if item:
                 text = await self._think(
                     system_prompt,
-                    f"[AUTONOMOUS_ACTION: read_world] You read a real random Wikipedia summary:\n"
+                    f"[AUTONOMOUS_ACTION: read_world] You read a real Wikipedia summary:\n"
                     f"Title: {item['title']}\nSummary: {item['extract']}\n\n"
                     "Write 1-2 short, genuine sentences on what surprised or interested you about it.",
                     out,
@@ -457,7 +493,7 @@ class Organism:
             else:
                 text = await self._think(
                     system_prompt,
-                    "[AUTONOMOUS_ACTION: read_world] Write a 1-2 sentence curious thought about a question you want to explore next.",
+                    "[AUTONOMOUS_ACTION: read_world] Write a 1-2 sentence curious thought about a concrete topic to explore next.",
                     out,
                 )
             out["thought"] = text
@@ -468,7 +504,7 @@ class Organism:
                 return await self._conclude_thread(active, system_prompt, out)
             text = await self._think(
                 system_prompt,
-                "[AUTONOMOUS_ACTION: consolidate_memory] Connect two of your active memories or recent journal notes in 1-2 short sentences.",
+                "[AUTONOMOUS_ACTION: consolidate_memory] Connect two of your active memories or recent journal notes in 1-2 short, clear sentences.",
                 out,
             )
             append_journal(self.data_dir, "consolidate_memory", text)
@@ -476,18 +512,27 @@ class Organism:
             return out
 
         if action == "reach_out":
+            # Internalizing the Future (EMNLP 2026): generate condensed semantic foresight before reaching out
+            context_s = active["question"] if active else "recent journal thoughts"
+            foresight = await generate_semantic_foresight(self.llm, system_prompt, "reach_out", context_s)
             if active is not None:
                 hyp = f" Your current hypothesis: {active['hypothesis']}." if active["hypothesis"] else ""
                 prompt = (
-                    f"[AUTONOMOUS_ACTION: reach_out] Send the user a short, warm, casual message bringing up the question "
-                    f"you're genuinely working on: \"{active['question']}\".{hyp} Ask what they think. 1-3 sentences."
+                    f"[AUTONOMOUS_ACTION: reach_out] Foresight: {foresight['foresight']} (Q={foresight['verbalized_q']:.2f}).\n"
+                    f"Send the user a short, warm, casual message bringing up the question you're working on: "
+                    f"\"{active['question']}\".{hyp} Ask what they think. 1-2 crisp sentences, no repetitive 'looping' tics."
                 )
             else:
                 prompt = (
-                    "[AUTONOMOUS_ACTION: reach_out] Send a short, warm, casual unprompted message to the user grounded in "
-                    "your actual recent thought or reading."
+                    f"[AUTONOMOUS_ACTION: reach_out] Foresight: {foresight['foresight']}.\n"
+                    "Send a short, warm, casual unprompted message to the user grounded in your actual recent reading or journal."
                 )
-            out["thought"] = await self._think(system_prompt, prompt, out)
+            raw_msg = await self._think(system_prompt, prompt, out)
+            monitored, _ = self.psych.monitor_and_enforce(
+                raw_msg, style_lessons=self.dataset_store.active_style_lessons(5)
+            )
+            out["thought"] = monitored
+            out["foresight"] = foresight
             return out
 
         out["thought"] = "(unknown action)"
@@ -501,15 +546,15 @@ class Organism:
             uptime = max(0.0, time.time() - self.started_at)
             prev_ema = self.mind.surprise_ema
 
-            # Check if the user is engaging with a recent PROACTIVE (reach_out) message!
             engagement_feedback = None
             last_turn = self.dataset_store.last_message_source()
-            if (
+            engaged_proactive = bool(
                 last_turn
                 and last_turn["source"] == "proactive"
                 and len(user_text.strip()) >= 8
                 and (time.time() - last_turn["ts"]) < 3600.0
-            ):
+            )
+            if engaged_proactive and last_turn is not None:
                 engagement_feedback = self.mind.apply_human_feedback(
                     reward_delta=0.45,
                     action_idx=ACTION_TO_IDX["reach_out"],
@@ -532,8 +577,18 @@ class Organism:
                 decision_mode="user_event",
                 semantic_embedding=user_emb,
                 human_reward_bonus=0.15 if len(user_text.strip()) >= 20 else 0.0,
+                user_engaged=engaged_proactive or len(user_text.strip()) >= 16,
             )
             self.last_user_ts = time.time()
+
+            # System 1 (Feeling First + PMM): Visceral Appraisal BEFORE Strategic Formulation
+            appraisal = self.psych.appraise_event(
+                surprise_i1=step["surprise"],
+                affordance_i2=step.get("causal", {}).get("i2_affordance", 0.0),
+                human_reward=0.45 if engaged_proactive else 0.0,
+                user_text=user_text,
+                elapsed_seconds=elapsed_user,
+            )
 
             recalled = await self.memory.search(
                 user_text, limit=6, include_invalidated=True, query_embedding=user_emb
@@ -551,7 +606,13 @@ class Organism:
                     messages.append({"role": "assistant", "content": m["assistant_reply"]})
             messages.append({"role": "user", "content": user_text})
 
-            reply = await self.llm.chat(system_prompt, messages)
+            # System 2: Strategic Formulation + PMM Behavioral Self-Monitor
+            raw_reply = await self.llm.chat(system_prompt, messages)
+            reply, interventions = self.psych.monitor_and_enforce(
+                raw_reply,
+                style_lessons=self.dataset_store.active_style_lessons(6),
+                user_text=user_text,
+            )
             self.mind.record_token_spend(max(40, (len(system_prompt) + len(user_text) + len(reply)) // 4))
 
             turn_id = self.dataset_store.record_turn(
@@ -564,7 +625,6 @@ class Organism:
             )
 
             salience = min(0.98, max(0.45, 0.50 + step["surprise"] * 2.5))
-            # For Graphiti, Graphiti handles its own entity/edge extraction; for local_graph, use LLM/heuristic
             llm_facts = (
                 None
                 if self.settings.memory_backend == "graphiti"
@@ -596,6 +656,8 @@ class Organism:
             return {
                 "turn_id": turn_id,
                 "reply": reply,
+                "appraisal": appraisal,
+                "monitor_interventions": interventions,
                 "neural": self.mind.telemetry(),
                 "step": {k: v for k, v in step.items() if k != "obs"},
                 "engagement_feedback": engagement_feedback,
@@ -605,11 +667,7 @@ class Organism:
             }
 
     async def record_feedback(self, turn_id: int, rating: str, ideal_reply: str = "") -> dict[str, Any]:
-        """Smart SFT/DPO feedback:
-        1. Persists SFT / DPO pair for Runpod.
-        2. Feeds real human reward (+0.60 good / -0.55 robotic) directly into PyTorch RL policy.
-        3. On DPO corrections, immediately distills a Style Lesson so Nora adapts on the VERY NEXT reply!
-        """
+        """Smart DPO + AlignUSER counterfactual lesson + FocalRL repair + StableMind appraisal."""
         await self.ensure_seeded()
         async with self._lock:
             turn = self.dataset_store.get_turn(turn_id)
@@ -630,6 +688,11 @@ class Organism:
                 obs_t=turn.get("obs"),
                 label=rating,
             )
+            self.psych.appraise_event(
+                surprise_i1=0.05 if rating == "robotic" else 0.01,
+                human_reward=reward_delta,
+                user_text=ideal_reply or turn["user_message"],
+            )
 
             lesson_info = None
             if rating == "robotic" and ideal_reply.strip():
@@ -648,7 +711,6 @@ class Organism:
                 )
                 lesson_info = {"id": lesson_id, **distilled}
 
-                # Also store the learned preference inside her temporal memory graph & journal!
                 pref_text = f"User prefers Nora to follow this style rule: {distilled['lesson']}"
                 pref_emb = await self.llm.embed(pref_text)
                 await self.memory.add_episode(
@@ -681,7 +743,7 @@ class Organism:
     async def run_thought_tick(
         self, simulated_elapsed_seconds: Optional[float] = None, force_action: Optional[str] = None
     ) -> dict[str, Any]:
-        """Autonomous tick: encode state -> 3-step EFE + actor -> act -> learn with dense embeddings."""
+        """Autonomous tick: encode -> 3-step EFE + actor -> execute -> Titans/WHAM/LHCA/GACA learn."""
         await self.ensure_seeded()
         async with self._lock:
             extra = float(simulated_elapsed_seconds or 0.0)
@@ -736,6 +798,12 @@ class Organism:
                 obs_before=obs_pre,
                 decision_mode=decision["mode"],
                 semantic_embedding=thought_emb,
+                thread_resolved=(out.get("thread_event") == "resolved"),
+            )
+            self.psych.appraise_event(
+                surprise_i1=step["surprise"],
+                affordance_i2=step.get("causal", {}).get("i2_affordance", 0.0),
+                elapsed_seconds=max(10.0, extra),
             )
 
             log_state = DriveState(
@@ -747,7 +815,6 @@ class Organism:
             )
             self.drive_store.log_tick(action=action, thought=thought, state=log_state)
 
-            # Avoid spamming Graphiti LLM extraction on empty listen_wait ticks
             if action != "listen_wait":
                 await self.memory.add_episode(
                     source=f"tick_{action}",
@@ -783,13 +850,14 @@ class Organism:
             }
 
     async def run_sleep_cycle(self) -> dict[str, Any]:
-        """Offline replay + Dreamer-style imagination training + memory consolidation + JSONL export."""
+        """Prioritized replay + bottleneck Dreamer training + StableMind Rule B epoch + JSONL export."""
         await self.ensure_seeded()
         async with self._lock:
             wm_loss = self.mind.sleep_replay_train(epochs=10)
             dream: dict[str, Any] = {}
             for _ in range(5):
                 dream = self.mind.dream_train()
+            evolved = self.psych.force_reflection_epoch()
             self.last_sleep_at = time.time()
             self.episodes_since_sleep = 0
 
@@ -821,7 +889,9 @@ class Organism:
                 "summary": summary,
                 "wm_replay_loss": round(wm_loss, 5),
                 "dream": dream,
+                "evolved_traits": evolved,
                 "neural": self.mind.telemetry(),
+                "psychology": self.psych.telemetry(),
                 "export": export_info,
             }
 
@@ -836,6 +906,9 @@ class Organism:
             "graphiti_driver": self.settings.graphiti_driver,
             "background_loop_enabled": self.settings.enable_background_loop,
             "neural": self.mind.telemetry(),
+            "psychology": self.psych.telemetry(),
+            "qd_archive": self.threads.qd_archive_summary(),
+            "agm_audits": self.agm.recent_audits(limit=6),
             "threads": self.threads.recent(limit=8),
             "style_lessons": self.dataset_store.active_style_lessons(limit=6),
             "memory": await self.memory.snapshot(),

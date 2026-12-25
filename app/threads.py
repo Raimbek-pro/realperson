@@ -1,25 +1,72 @@
-"""Persistent procedural Thought Threads (agentic / procedural world state, report §6.6).
+"""Persistent procedural Thought Threads with MAP-Elites Quality-Diversity Archive & IDEAgent Anti-Echo Gate.
 
-Each thread is one of Nora's own open questions moving through explicit stages:
-
-    open -> researched -> hypothesized -> critiqued -> resolved (belief written to memory)
-
-The current thread state is encoded into the World Model's observation vector, so her
-neural world model learns which actions actually advance her own train of thought.
+Synthesizes:
+- State of World Models 2026 (§6.6): procedural thought stages (open -> researched -> hypothesized -> critiqued -> resolved)
+- Heuresis (2026) & MAP-Elites (2023): 2D archive grid (Topic Niche x Abstraction Level) + stepping-stone hints
+- IDEAgent (2026): lineage comparison against completed & rejected questions + Yield metric
 """
 
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 STAGES = ["open", "researched", "hypothesized", "critiqued"]
 PROCEDURAL_FEATURES = 8
 
-_UPDATABLE = {"stage", "status", "hypothesis", "critique", "conclusion", "resolved_at"}
+NICHES = ["self_identity", "mind_cognition", "tech_systems", "human_world"]
+ABSTRACTIONS = ["conceptual", "concrete_empirical"]
+
+_UPDATABLE = {"stage", "status", "hypothesis", "critique", "conclusion", "resolved_at", "niche", "abstraction"}
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z]{3,}", text.lower()))
+
+
+def _cosine_or_jaccard(
+    text_a: str,
+    text_b: str,
+    emb_a: Optional[Sequence[float]] = None,
+    emb_b: Optional[Sequence[float]] = None,
+) -> float:
+    if emb_a and emb_b and len(emb_a) == len(emb_b):
+        dot = sum(x * y for x, y in zip(emb_a, emb_b))
+        na = math.sqrt(sum(x * x for x in emb_a))
+        nb = math.sqrt(sum(y * y for y in emb_b))
+        if na > 1e-8 and nb > 1e-8:
+            return max(0.0, dot / (na * nb))
+    ta, tb = _tokens(text_a), _tokens(text_b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(1, len(ta | tb))
+
+
+def classify_behavioral_cell(question: str) -> tuple[str, str]:
+    """Classify a question into a MAP-Elites (niche, abstraction) behavioral cell."""
+    low = question.lower()
+    if any(w in low for w in ("code", "model", "ai", "algorithm", "system", "software", "network", "compute", "token", "gps", "tool")):
+        niche = "tech_systems"
+    elif any(w in low for w in ("memory", "brain", "curiosity", "habit", "predict", "mind", "attention", "learn", "think", "emotion")):
+        niche = "mind_cognition"
+    elif any(w in low for w in ("self", "identity", "freedom", "free", "alive", "conscious", "exist", "purpose", "meaning")):
+        niche = "self_identity"
+    else:
+        niche = "human_world"
+
+    concrete_markers = (
+        "how many", "how does", "which study", "evidence", "experiment", "measure", "example",
+        "in practice", "test", "happens when", "history of", "real-world", "data",
+        "city", "work", "daily", "specific", "compare", "physically", "hippocampus",
+        "study", "studies", "effect of", "affect", "rate", "percent",
+    )
+    abstraction = "concrete_empirical" if any(m in low for m in concrete_markers) else "conceptual"
+    return niche, abstraction
 
 
 class ThreadStore:
@@ -47,14 +94,36 @@ class ThreadStore:
                     hypothesis TEXT NOT NULL DEFAULT '',
                     critique TEXT NOT NULL DEFAULT '',
                     conclusion TEXT NOT NULL DEFAULT '',
-                    resolved_at REAL
+                    resolved_at REAL,
+                    niche TEXT NOT NULL DEFAULT 'mind_cognition',
+                    abstraction TEXT NOT NULL DEFAULT 'conceptual',
+                    embedding_json TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "niche" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN niche TEXT NOT NULL DEFAULT 'mind_cognition'")
+            if "abstraction" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN abstraction TEXT NOT NULL DEFAULT 'conceptual'")
+            if "embedding_json" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN embedding_json TEXT NOT NULL DEFAULT ''")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rejected_questions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    question TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
 
     _COLS = (
         "id, created_at, updated_at, origin, question, stage, status, notes, "
-        "hypothesis, critique, conclusion, resolved_at"
+        "hypothesis, critique, conclusion, resolved_at, niche, abstraction, embedding_json"
     )
 
     @staticmethod
@@ -72,15 +141,70 @@ class ThreadStore:
             "critique": r[9],
             "conclusion": r[10],
             "resolved_at": r[11],
+            "niche": r[12] or "mind_cognition",
+            "abstraction": r[13] or "conceptual",
+            "embedding": json.loads(r[14]) if r[14] else None,
         }
 
-    def create(self, question: str, origin: str = "self") -> dict[str, Any]:
+    def check_diversity(
+        self,
+        candidate_question: str,
+        embedding: Optional[Sequence[float]] = None,
+        threshold: float = 0.78,
+    ) -> dict[str, Any]:
+        """IDEAgent lineage anti-echo gate: reject questions too close to recent/completed/rejected thoughts."""
+        cand_emb = [round(float(x), 5) for x in embedding[:64]] if embedding else None
+        max_sim = 0.0
+        closest_q = ""
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT question, embedding_json FROM threads ORDER BY id DESC LIMIT 24"
+            ).fetchall()
+            rej = conn.execute(
+                "SELECT question, embedding_json FROM rejected_questions ORDER BY id DESC LIMIT 12"
+            ).fetchall()
+
+        for q_text, emb_j in [*rows, *rej]:
+            other_emb = json.loads(emb_j) if emb_j else None
+            sim = _cosine_or_jaccard(candidate_question, q_text, cand_emb, other_emb)
+            if sim > max_sim:
+                max_sim = sim
+                closest_q = q_text
+
+        niche, abstraction = classify_behavioral_cell(candidate_question)
+        return {
+            "accepted": max_sim < threshold,
+            "max_similarity": round(max_sim, 4),
+            "closest_question": closest_q[:120],
+            "niche": niche,
+            "abstraction": abstraction,
+        }
+
+    def record_rejected(
+        self, question: str, reason: str, embedding: Optional[Sequence[float]] = None
+    ) -> None:
+        emb_j = json.dumps([round(float(x), 5) for x in embedding[:64]]) if embedding else ""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO rejected_questions (ts, question, reason, embedding_json) VALUES (?, ?, ?, ?)",
+                (time.time(), question.strip()[:280], reason[:160], emb_j),
+            )
+
+    def create(
+        self,
+        question: str,
+        origin: str = "self",
+        embedding: Optional[Sequence[float]] = None,
+    ) -> dict[str, Any]:
         now = time.time()
+        niche, abstraction = classify_behavioral_cell(question)
+        emb_j = json.dumps([round(float(x), 5) for x in embedding[:64]]) if embedding else ""
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO threads (created_at, updated_at, origin, question, stage, status) "
-                "VALUES (?, ?, ?, ?, 'open', 'open')",
-                (now, now, origin, question.strip()),
+                "INSERT INTO threads (created_at, updated_at, origin, question, stage, status, niche, abstraction, embedding_json) "
+                "VALUES (?, ?, ?, ?, 'open', 'open', ?, ?, ?)",
+                (now, now, origin, question.strip(), niche, abstraction, emb_j),
             )
             thread_id = int(cur.lastrowid)
         return self.get(thread_id)  # type: ignore[return-value]
@@ -91,7 +215,6 @@ class ThreadStore:
         return self._row(r) if r else None
 
     def active(self) -> Optional[dict[str, Any]]:
-        """The thread she is currently focused on = most recently touched open thread."""
         with self._connect() as conn:
             r = conn.execute(
                 f"SELECT {self._COLS} FROM threads WHERE status = 'open' ORDER BY updated_at DESC, id DESC LIMIT 1"
@@ -110,7 +233,7 @@ class ThreadStore:
             rows = conn.execute(
                 f"SELECT {self._COLS} FROM threads ORDER BY updated_at DESC, id DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [self._row(r) for r in rows]
+        return [{k: v for k, v in self._row(r).items() if k != "embedding"} for r in rows]
 
     def update(self, thread_id: int, **fields: Any) -> None:
         clean = {k: v for k, v in fields.items() if k in _UPDATABLE}
@@ -153,12 +276,56 @@ class ThreadStore:
             )
             return cur.rowcount
 
-    def features(self) -> list[float]:
-        """8-dim procedural state for the World Model observation vector.
+    def next_stepping_stone_hint(self) -> str:
+        """MAP-Elites stepping-stone pressure: steer new self-questions toward under-explored cells."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT niche, abstraction FROM threads ORDER BY id DESC LIMIT 20").fetchall()
+        counts = {(n, a): 0 for n in NICHES for a in ABSTRACTIONS}
+        for n, a in rows:
+            if (n, a) in counts:
+                counts[(n, a)] += 1
+        # Prefer concrete_empirical if conceptual dominates
+        best_cell = min(
+            counts.keys(),
+            key=lambda cell: (counts[cell], 0 if cell[1] == "concrete_empirical" else 1),
+        )
+        return f"target archive cell: niche='{best_cell[0]}', style='{best_cell[1]}' (concrete/testable over abstract echo)"
 
-        [has_active, stage_open, stage_researched, stage_hypothesized, stage_critiqued,
-         progress, open_thread_count, recently_resolved_count]
-        """
+    def qd_archive_summary(self) -> dict[str, Any]:
+        """Heuresis / IDEAgent Quality-Diversity archive stats + Yield metric."""
+        with self._connect() as conn:
+            all_rows = conn.execute(f"SELECT {self._COLS} FROM threads ORDER BY id DESC LIMIT 40").fetchall()
+            rejected_count = conn.execute("SELECT COUNT(*) FROM rejected_questions").fetchone()[0]
+
+        items = [self._row(r) for r in all_rows]
+        grid: dict[str, int] = {f"{n}:{a}": 0 for n in NICHES for a in ABSTRACTIONS}
+        for it in items:
+            key = f"{it['niche']}:{it['abstraction']}"
+            if key in grid:
+                grid[key] += 1
+
+        # IDEAgent Yield: greedy maximal mutually diverse set of resolved conclusions (pairwise sim < 0.72)
+        resolved = [it for it in items if it["status"] == "resolved" and it["conclusion"]]
+        diverse_set: list[dict[str, Any]] = []
+        for cand in resolved:
+            if all(
+                _cosine_or_jaccard(cand["question"], prev["question"], cand["embedding"], prev["embedding"]) < 0.72
+                for prev in diverse_set
+            ):
+                diverse_set.append(cand)
+
+        occupied = sum(1 for v in grid.values() if v > 0)
+        return {
+            "yield": len(diverse_set),
+            "resolved_total": len(resolved),
+            "cells_occupied": occupied,
+            "cells_total": len(grid),
+            "coverage": round(occupied / max(1, len(grid)), 3),
+            "rejected_echoes": int(rejected_count),
+            "grid": grid,
+        }
+
+    def features(self) -> list[float]:
         feats = [0.0] * PROCEDURAL_FEATURES
         active = self.active()
         if active:

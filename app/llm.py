@@ -76,11 +76,14 @@ class LLMClient:
 
         prompt = (
             "The user corrected how an AI persona named Nora replied. "
-            "Compare the REJECTED reply with the user's CHOSEN reply (or suggestion) and distill ONE crisp, "
-            "actionable style/behavior rule Nora should immediately follow from now on.\n"
+            "Compare the REJECTED reply with the user's CHOSEN reply (or explicit instruction) and distill ONE "
+            "strict, enforceable behavioral rule Nora must obey from now on.\n"
+            "IMPORTANT: Preserve hard constraints explicitly — e.g., if CHOSEN is 1-2 sentences while REJECTED is longer, "
+            "explicitly include 'STRICTLY max 2 sentences'; if REJECTED starts with filler ('That's a...', 'Good point'), "
+            "explicitly ban that opening.\n"
             "Return ONLY valid JSON with keys:\n"
-            '  "lesson": string (max 150 chars, concrete rule starting with a verb),\n'
-            '  "avoid": string (max 80 chars, specific habit or phrasing to stop doing).'
+            '  "lesson": string (max 160 chars, strict imperative rule preserving exact length/format/tone constraints),\n'
+            '  "avoid": string (max 80 chars, exact habit or phrase to stop).'
         )
         body = (
             f"User said: {user_message or '(proactive message)'}\n"

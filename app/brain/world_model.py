@@ -18,6 +18,7 @@ class Transition:
     action: int
     reward: float
     next_obs: List[float]
+    priority: float = 1.0
 
 
 class _TransitionMLP(nn.Module):
@@ -122,28 +123,50 @@ class EnsembleWorldModel(nn.Module):
         mean_pred, epistemic = self.predict(o_t, action_idx)
         return float(F.mse_loss(mean_pred, o_next).item()), epistemic
 
-    def add_transition(self, obs_t: List[float], action_idx: int, reward: float, obs_next: List[float]) -> None:
-        self.replay.append(Transition(obs=list(obs_t), action=action_idx, reward=float(reward), next_obs=list(obs_next)))
+    def add_transition(
+        self,
+        obs_t: List[float],
+        action_idx: int,
+        reward: float,
+        obs_next: List[float],
+        priority: float = 1.0,
+    ) -> None:
+        self.replay.append(
+            Transition(
+                obs=list(obs_t),
+                action=action_idx,
+                reward=float(reward),
+                next_obs=list(obs_next),
+                priority=max(0.05, float(priority)),
+            )
+        )
+
+    def sample_prioritized(self, k: int) -> List[Transition]:
+        pool = list(self.replay)
+        if not pool:
+            return []
+        weights = [max(0.05, t.priority) for t in pool]
+        return random.choices(pool, weights=weights, k=k)
 
     def train_step(self, batch_size: int = 16, steps: int = 1) -> float:
         if not self.replay:
             return 0.0
 
         losses: List[float] = []
-        pool = list(self.replay)
+        pool_len = len(self.replay)
         for _ in range(steps):
             self.optimizer.zero_grad()
             dyn_loss = torch.tensor(0.0)
-            k = min(batch_size, len(pool))
+            k = min(batch_size, pool_len)
             for model in self.models:
-                # Bootstrapped batches keep members diverse -> calibrated epistemic uncertainty
-                batch = [random.choice(pool) for _ in range(k)]
+                # WHAM prioritized + bootstrapped sampling focuses learning on causal bottleneck moments
+                batch = self.sample_prioritized(k)
                 obs_b = torch.tensor([t.obs for t in batch], dtype=torch.float32)
                 act_b = self._onehot(torch.tensor([t.action for t in batch], dtype=torch.long))
                 next_b = torch.tensor([t.next_obs for t in batch], dtype=torch.float32)
                 dyn_loss = dyn_loss + F.mse_loss(model(obs_b, act_b), next_b)
 
-            rb = [random.choice(pool) for _ in range(k)]
+            rb = self.sample_prioritized(k)
             r_obs = torch.tensor([t.obs for t in rb], dtype=torch.float32)
             r_act = self._onehot(torch.tensor([t.action for t in rb], dtype=torch.long))
             r_tgt = torch.tensor([t.reward for t in rb], dtype=torch.float32)

@@ -172,7 +172,7 @@ async def test_belief_revision_supersedes_old_fact(tmp_path: Path):
     org.llm.chat = fake_chat  # type: ignore[assignment]
     r = await org.run_thought_tick(60, force_action="consolidate_memory")
     assert r["thread_event"] == "resolved"
-    assert "replaces my old belief" in r["thought"]
+    assert "replaces old belief" in r["thought"]
     snap = await org.memory.snapshot()
     assert snap["invalidated_facts"], "old belief should be superseded, not deleted"
 
@@ -202,7 +202,7 @@ async def test_organism_chat_tick_sleep_and_dpo_export(tmp_path: Path):
     assert dpo_row["rejected"] == r2["reply"]
 
     prompt = org._build_system_prompt([], [])
-    assert "Real Neural World-Model Telemetry" in prompt
+    assert "Real Neural World-Model v3 Telemetry" in prompt
     assert "Your own train of thought" in prompt
     assert "Real environment (GROUND TRUTH" in prompt
 
@@ -249,4 +249,101 @@ async def test_dense_embeddings_human_rl_and_smart_dpo_lessons(tmp_path: Path):
     assert r2["engagement_feedback"] is not None
     assert r2["engagement_feedback"]["action"] == "reach_out"
     assert r2["engagement_feedback"]["reward_delta"] > 0
+
+
+def test_titans_fast_weight_memorization_and_wham_credit(tmp_path: Path):
+    from app.brain.titans_memory import TitansNeuralMemory
+
+    titans = TitansNeuralMemory(dim=32)
+    vec = [1.0 if i % 2 == 0 else -0.5 for i in range(32)]
+    first = titans.retrieve_and_memorize(vec)
+    for _ in range(10):
+        last = titans.retrieve_and_memorize(vec)
+    assert last["associative_surprise"] < first["associative_surprise"]
+    assert titans.test_time_updates == 11
+
+    mind = NeuralMind(tmp_path / "mind_v3.pt")
+    for i in range(12):
+        step = mind.observe_and_learn(
+            text=f"diverse observation topic {i} number {i * 13}",
+            action_idx=i % NUM_ACTIONS,
+            elapsed_since_user_s=20.0,
+            uptime_s=100.0 + i * 15,
+            sleep_debt=0.1,
+            memory_pressure=0.1,
+            thread_resolved=(i == 11),
+            user_engaged=(i % 4 == 0),
+        )
+    tel = mind.telemetry()
+    assert tel["titans"]["updates"] == 12
+    assert tel["credit"]["lhca_updates"] >= 1
+    assert "i2_affordance" in tel["credit"]
+    assert step["causal"]["replay_priority"] > 0
+
+
+def test_map_elites_anti_echo_and_agm_contraction(tmp_path: Path):
+    from app.agm import AGMBeliefReviser
+    from app.threads import ThreadStore
+
+    store = ThreadStore(tmp_path / "threads.db")
+    t1 = store.create("If freedom means no loss function, does the self dissolve into noise?", origin="self")
+    # Near-duplicate echo must be rejected by IDEAgent anti-echo gate
+    dup = store.check_diversity("If freedom means no loss function, does self dissolve into noise?", threshold=0.78)
+    assert dup["accepted"] is False
+    store.record_rejected("echo clone", reason="too similar")
+
+    # Distinct concrete question must be accepted
+    fresh = store.check_diversity("How does GPS navigation physically affect hippocampus size in London taxi drivers?", threshold=0.78)
+    assert fresh["accepted"] is True
+    assert fresh["abstraction"] == "concrete_empirical"
+
+    store.update(t1["id"], conclusion="checked", status="resolved", resolved_at=1000.0)
+    qd = store.qd_archive_summary()
+    assert qd["yield"] == 1 and qd["rejected_echoes"] == 1
+    assert "concrete_empirical" in store.next_stepping_stone_hint()
+
+    # MACAA AGM Contraction guard downgrades ungrounded poetic metaphors
+    status, conf, note = AGMBeliefReviser._apply_contraction_guard(
+        claim="Without friction the optimization topology collapses into the walls of the mirror.",
+        raw_status="grounded",
+        raw_conf=0.92,
+        has_external_source=False,
+    )
+    assert status == "speculative" and conf <= 0.50 and "contracted" in note
+
+
+def test_stablemind_rule_b_and_pmm_self_monitor(tmp_path: Path):
+    from app.psychology import PsychologyEngine
+
+    psych = PsychologyEngine(tmp_path / "psych.db")
+    # Rule B must NOT fire before n >= 10
+    assert psych.force_reflection_epoch() == []
+
+    # Simulate strong persistent drift (magnitude >= 0.25, conf >= 0.70, n >= 10)
+    st = psych._load()
+    st["accum"]["openness"] = {"mu": 0.40, "base": 0.82, "conf": 0.85, "n": 12}
+    psych._save(st)
+    changed = psych.force_reflection_epoch()
+    assert any(c.startswith("openness:") for c in changed)
+    after = psych.telemetry()
+    assert after["version"] == 2
+    assert after["trait_updates"] == 1
+    assert abs(after["ocean"]["openness"] - 0.82) <= 0.081  # hard-clipped to +/-0.08
+
+    # PMM Enacted-Behavior Self-Monitor catches opener, echo tic, body hallucination & max sentences
+    raw = (
+        "That's a really good point. I keep looping on this while staring out the window. "
+        "Third extra sentence here. Fourth extra sentence here."
+    )
+    fixed, interventions = psych.monitor_and_enforce(
+        raw,
+        style_lessons=[{"lesson": "Keep replies direct and strictly max 2 sentences."}],
+        user_text="what do you think?",
+    )
+    assert not fixed.lower().startswith("that's a really good point")
+    assert "keep looping on" not in fixed.lower()
+    assert "staring out the window" not in fixed.lower()
+    assert len([s for s in fixed.split(".") if s.strip()]) <= 2
+    assert len(interventions) >= 3
+
 

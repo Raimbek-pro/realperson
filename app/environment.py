@@ -49,10 +49,13 @@ def read_recent_journal(data_dir: Path, limit: int = 4) -> list[str]:
     return lines[-limit:]
 
 
+WIKI_USER_AGENT = "RealPersonLocalAgent/0.2 (https://github.com/Raimbek-pro/realperson)"
+
+
 async def fetch_real_curiosity_item() -> Optional[dict[str, str]]:
     """Fetch a real random Wikipedia summary ($0, no API key) so Nora reads real things when curious/bored."""
     url = "https://en.wikipedia.org/api/rest_v1/page/random/summary"
-    headers = {"User-Agent": "RealPersonLocalAgent/0.1 (local personal experiment)"}
+    headers = {"User-Agent": WIKI_USER_AGENT}
     try:
         async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
@@ -91,42 +94,50 @@ def _search_keywords(question: str, k: int = 5) -> str:
 
 
 async def fetch_targeted_item(question: str) -> Optional[dict[str, str]]:
-    """Targeted research for an active Thought Thread: search Wikipedia for the question's keywords ($0)."""
-    query = _search_keywords(question)
-    if not query:
+    """Targeted research for an active Thought Thread: search Wikipedia with progressive 3->2->1 keyword fallback ($0)."""
+    words = _search_keywords(question, k=4).split()
+    if not words:
         return None
-    headers = {"User-Agent": "RealPersonLocalAgent/0.1 (local personal experiment)"}
+    headers = {"User-Agent": WIKI_USER_AGENT}
+    # Try narrower -> broader queries so abstract philosophical questions still find real Wikipedia pages
+    candidates = []
+    for n in (3, 2, 1):
+        if len(words) >= n:
+            q = " ".join(words[:n])
+            if q not in candidates:
+                candidates.append(q)
     try:
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            resp = await client.get(
-                "https://en.wikipedia.org/w/rest.php/v1/search/page",
-                params={"q": query, "limit": 1},
-                headers=headers,
-            )
-            resp.raise_for_status()
-            pages = resp.json().get("pages", [])
-            if not pages:
-                return None
-            key = pages[0].get("key")
-            if not key:
-                return None
-            summary = await client.get(
-                f"https://en.wikipedia.org/api/rest_v1/page/summary/{key}", headers=headers
-            )
-            summary.raise_for_status()
-            data = summary.json()
-            title = str(data.get("title", "")).strip()
-            extract = str(data.get("extract", "")).strip()
-            if not title or not extract:
-                return None
-            return {
-                "title": title,
-                "extract": extract[:600],
-                "query": query,
-                "url": str(data.get("content_urls", {}).get("desktop", {}).get("page", "")),
-            }
+            for query in candidates:
+                resp = await client.get(
+                    "https://en.wikipedia.org/w/rest.php/v1/search/page",
+                    params={"q": query, "limit": 1},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                pages = resp.json().get("pages", [])
+                if not pages:
+                    continue
+                key = pages[0].get("key")
+                if not key:
+                    continue
+                summary = await client.get(
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{key}", headers=headers
+                )
+                summary.raise_for_status()
+                data = summary.json()
+                title = str(data.get("title", "")).strip()
+                extract = str(data.get("extract", "")).strip()
+                if title and extract:
+                    return {
+                        "title": title,
+                        "extract": extract[:600],
+                        "query": query,
+                        "url": str(data.get("content_urls", {}).get("desktop", {}).get("page", "")),
+                    }
     except Exception:
         return None
+    return None
 
 
 def build_environment_block(
