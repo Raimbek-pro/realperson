@@ -205,3 +205,48 @@ async def test_organism_chat_tick_sleep_and_dpo_export(tmp_path: Path):
     assert "Real Neural World-Model Telemetry" in prompt
     assert "Your own train of thought" in prompt
     assert "Real environment (GROUND TRUTH" in prompt
+
+
+@pytest.mark.asyncio
+async def test_dense_embeddings_human_rl_and_smart_dpo_lessons(tmp_path: Path):
+    from app.brain.encoder import project_dense_embedding
+
+    # 1. Johnson-Lindenstrauss projection preserves semantic proximity
+    a = [1.0 if i < 64 else 0.0 for i in range(256)]
+    a_close = [1.0 if i < 60 else 0.0 for i in range(256)]
+    b_far = [1.0 if i >= 192 else 0.0 for i in range(256)]
+    pa, pac, pb = project_dense_embedding(a), project_dense_embedding(a_close), project_dense_embedding(b_far)
+    sim_close = sum(x * y for x, y in zip(pa, pac))
+    sim_far = sum(x * y for x, y in zip(pa, pb))
+    assert sim_close > 0.7 and sim_close > sim_far + 0.5
+
+    # 2. Smart DPO feedback distills immediate Style Lesson, feeds RL policy, and injects into next prompt
+    org = Organism(_settings(tmp_path))
+    r1 = await org.handle_user_message("I think people just follow scripts to stay sane")
+    fb = await org.record_feedback(
+        r1["turn_id"],
+        "robotic",
+        "don't start with 'that's a good point', just push back directly in one short sentence",
+    )
+    assert fb["ok"] is True
+    assert fb["lesson"] and len(fb["lesson"]["lesson"]) > 5
+    assert fb["rl_update"]["reward_delta"] < 0
+    assert org.mind.human_feedback_updates == 1
+
+    prompt = org._build_system_prompt([], [])
+    assert "Direct style lessons learned from the user's corrections" in prompt
+    assert fb["lesson"]["lesson"] in prompt
+
+    # 3. Good (SFT) feedback boosts RL policy positively
+    fb_good = await org.record_feedback(r1["turn_id"], "good")
+    assert fb_good["rl_update"]["reward_delta"] > 0
+    assert org.mind.human_feedback_updates == 2
+
+    # 4. Engaging with a proactive message rewards reach_out automatically
+    t = await org.run_thought_tick(60, force_action="reach_out")
+    assert t["proactive_turn_id"] is not None
+    r2 = await org.handle_user_message("actually yeah, that question about attractors is super interesting")
+    assert r2["engagement_feedback"] is not None
+    assert r2["engagement_feedback"]["action"] == "reach_out"
+    assert r2["engagement_feedback"]["reward_delta"] > 0
+

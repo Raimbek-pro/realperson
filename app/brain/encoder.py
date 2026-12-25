@@ -4,10 +4,12 @@ import hashlib
 import math
 import re
 from datetime import datetime
-from typing import Optional, Sequence
+from typing import Dict, Optional, Sequence
+
+import numpy as np
 
 # Observation layout (56 dims):
-#   [0:32)  semantic   — signed n-gram projection of text
+#   [0:32)  semantic   — real dense embedding (JL-projected to R^32) or offline n-gram hash fallback
 #   [32:40) temporal   — clock, silence, uptime, message shape, novelty
 #   [40:48) procedural — her own Thought Thread state (agentic world model, report §6.6)
 #   [48:56) vitals     — real budget, sleep debt, surprise/curiosity EMAs, memory pressure...
@@ -49,15 +51,43 @@ ACTION_NAMES = [
 NUM_ACTIONS = len(ACTION_NAMES)
 ACTION_TO_IDX = {name: i for i, name in enumerate(ACTION_NAMES)}
 
+_JL_MATRICES: Dict[tuple[int, int], np.ndarray] = {}
+
 
 def _clamp(v: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, float(v)))
 
 
+def project_dense_embedding(embedding: Sequence[float], dim: int = SEMANTIC_DIM) -> list[float]:
+    """Deterministic Johnson–Lindenstrauss projection from high-dim embeddings (e.g. 3072) to R^32.
+
+    Preserves relative cosine similarity and semantic distances so World-Model MSE and novelty
+    reflect real conceptual surprise instead of surface word overlap.
+    """
+    arr = np.asarray(embedding, dtype=np.float32)
+    in_dim = int(arr.shape[0])
+    if in_dim == dim:
+        proj = arr
+    else:
+        key = (in_dim, dim)
+        mat = _JL_MATRICES.get(key)
+        if mat is None:
+            rng = np.random.default_rng(seed=42 + in_dim * 31 + dim)
+            mat = rng.standard_normal((in_dim, dim), dtype=np.float32) / math.sqrt(dim)
+            _JL_MATRICES[key] = mat
+        proj = arr @ mat
+
+    norm = float(np.linalg.norm(proj))
+    if norm > 1e-8:
+        proj = proj / norm
+    return [float(x) for x in proj]
+
+
 class SensoryEncoder:
     """Projects real text + temporal signals + procedural thread state + real vitals into R^56.
 
-    Zero external API calls (<1ms on CPU), deterministic, bounded.
+    Uses real dense semantic embeddings when supplied (e.g. gemini-embedding-001 via JL projection),
+    and gracefully falls back to offline signed n-gram hashing in local_sim/offline mode.
     """
 
     @staticmethod
@@ -109,8 +139,12 @@ class SensoryEncoder:
         recent_semantic_vecs: Sequence[Sequence[float]] = (),
         is_user_event: bool = False,
         procedural: Optional[Sequence[float]] = None,
+        semantic_embedding: Optional[Sequence[float]] = None,
     ) -> tuple[list[float], list[float], float]:
-        sem = self.encode_text(text, SEMANTIC_DIM)
+        if semantic_embedding is not None and len(semantic_embedding) > 0:
+            sem = project_dense_embedding(semantic_embedding, SEMANTIC_DIM)
+        else:
+            sem = self.encode_text(text, SEMANTIC_DIM)
         novelty = self.cosine_novelty(sem, recent_semantic_vecs)
 
         now = datetime.now()

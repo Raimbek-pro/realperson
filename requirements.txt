@@ -8,5 +8,5 @@ numpy>=1.26.0
 pytest>=8.3.0
 pytest-asyncio>=0.24.0
 
-# Optional: uncomment when switching MEMORY_BACKEND=graphiti with Neo4j/FalkorDB
-# graphiti-core>=0.5.0
+# Real getzep/graphiti temporal knowledge graph with Gemini + embedded local RelateDriver (zero Docker)
+graphiti-core[google-genai,relate]>=1.0.0

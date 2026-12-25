@@ -96,6 +96,9 @@ class NeuralMind:
         self.last_policy_loss: float = 0.0
         self.policy_updates: int = 0
         self.dream_updates: int = 0
+        self.human_feedback_updates: int = 0
+        self.human_reward_ema: float = 0.0
+        self.embedding_mode: str = "hash"
         self.last_dream: Dict[str, float] = {}
         self.last_plan: Dict[str, Any] = {}
         self.reward_by_mode: Dict[str, Deque[float]] = {
@@ -255,9 +258,12 @@ class NeuralMind:
         procedural: Optional[Sequence[float]] = None,
         obs_before: Optional[List[float]] = None,
         decision_mode: str = "planned",
+        semantic_embedding: Optional[Sequence[float]] = None,
+        human_reward_bonus: float = 0.0,
     ) -> Dict[str, Any]:
         """Encode what actually happened, measure surprise vs prediction, update World Model + Policy."""
         self.record_token_spend(token_cost)
+        self.embedding_mode = "dense" if (semantic_embedding is not None and len(semantic_embedding) > 0) else "hash"
         obs_next, sem_vec, novelty = self.encoder.encode(
             text,
             elapsed_since_user_s=elapsed_since_user_s,
@@ -270,6 +276,7 @@ class NeuralMind:
             recent_semantic_vecs=self.recent_semantic_vecs,
             is_user_event=is_user_event,
             procedural=procedural,
+            semantic_embedding=semantic_embedding,
         )
         self.recent_semantic_vecs.append(sem_vec)
 
@@ -294,7 +301,13 @@ class NeuralMind:
                 + 0.1 * max(0.0, obs_next[P_HAS_ACTIVE] - obs_t[P_HAS_ACTIVE])
             )
             reward = round(
-                0.45 * learning_progress + 0.35 * novelty + progress_reward - cost_penalty - homeo_penalty, 5
+                0.45 * learning_progress
+                + 0.35 * novelty
+                + progress_reward
+                + float(human_reward_bonus)
+                - cost_penalty
+                - homeo_penalty,
+                5,
             )
 
             self.world_model.add_transition(obs_t, action_idx, reward, obs_next)
@@ -360,6 +373,48 @@ class NeuralMind:
         self.policy_optimizer.step()
         self.policy_updates += 1
         self.last_policy_loss = float(loss.item())
+
+    def apply_human_feedback(
+        self,
+        reward_delta: float,
+        *,
+        action_idx: Optional[int] = None,
+        obs_t: Optional[List[float]] = None,
+        label: str = "feedback",
+    ) -> Dict[str, Any]:
+        """Feed real human engagement (Good SFT, Robotic DPO, or proactive reply engagement) directly into RL."""
+        o_t = obs_t if (obs_t is not None and len(obs_t) == OBS_DIM) else self.last_obs
+        o_next = self.last_obs if (self.last_obs is not None and len(self.last_obs) == OBS_DIM) else o_t
+        act = int(action_idx) if action_idx is not None else self.last_action
+        r = max(-1.0, min(1.0, float(reward_delta)))
+
+        if o_t is not None and o_next is not None:
+            self.world_model.add_transition(o_t, act, r, o_next)
+            self.world_model.train_step(batch_size=16, steps=1)
+            self._update_actor_critic(o_t, act, r, o_next)
+
+        self.human_feedback_updates += 1
+        self.human_reward_ema = round(0.75 * self.human_reward_ema + 0.25 * r, 5)
+        self.last_reward = round(r, 5)
+        self.history.append(
+            {
+                "surprise": round(self.last_surprise, 5),
+                "epistemic": round(self.last_epistemic, 6),
+                "reward": round(r, 5),
+                "wm_loss": round(self.world_model.last_loss, 5),
+                "novelty": 0.0,
+                "progress_reward": 0.0,
+                "action": ACTION_NAMES[act],
+                "mode": f"human_{label}",
+            }
+        )
+        self._save()
+        return {
+            "reward_delta": round(r, 4),
+            "action": ACTION_NAMES[act],
+            "human_feedback_updates": self.human_feedback_updates,
+            "human_reward_ema": self.human_reward_ema,
+        }
 
     def sleep_replay_train(self, epochs: int = 8) -> float:
         loss = self.world_model.train_step(batch_size=32, steps=epochs)
@@ -499,6 +554,9 @@ class NeuralMind:
             "wm_updates": self.world_model.total_updates,
             "policy_updates": self.policy_updates,
             "dream_updates": self.dream_updates,
+            "human_feedback_updates": self.human_feedback_updates,
+            "human_reward_ema": round(self.human_reward_ema, 4),
+            "embedding_mode": self.embedding_mode,
             "last_dream": self.last_dream,
             "replay_size": len(self.world_model.replay),
             "tokens_spent": self.tokens_spent,
@@ -534,6 +592,9 @@ class NeuralMind:
                 "wm_loss": self.world_model.last_loss,
                 "policy_updates": self.policy_updates,
                 "dream_updates": self.dream_updates,
+                "human_feedback_updates": self.human_feedback_updates,
+                "human_reward_ema": self.human_reward_ema,
+                "embedding_mode": self.embedding_mode,
                 "last_dream": self.last_dream,
                 "last_plan": self.last_plan,
                 "reward_by_mode": {k: list(v) for k, v in self.reward_by_mode.items()},
@@ -577,6 +638,9 @@ class NeuralMind:
             self.world_model.last_loss = float(ckpt.get("wm_loss", 0.0))
             self.policy_updates = int(ckpt.get("policy_updates", 0))
             self.dream_updates = int(ckpt.get("dream_updates", 0))
+            self.human_feedback_updates = int(ckpt.get("human_feedback_updates", 0))
+            self.human_reward_ema = float(ckpt.get("human_reward_ema", 0.0))
+            self.embedding_mode = str(ckpt.get("embedding_mode", "hash"))
             self.last_dream = dict(ckpt.get("last_dream", {}))
             self.last_plan = dict(ckpt.get("last_plan", {}))
             for mode, values in ckpt.get("reward_by_mode", {}).items():

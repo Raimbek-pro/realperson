@@ -41,14 +41,14 @@ flowchart TB
 
 | Layer | File | What it actually does |
 |---|---|---|
-| **Sensory Encoder (`R^56`)** | `app/brain/encoder.py` | Encodes text (signed n-gram hashing, zero API calls), cyclical local time, silence duration, semantic novelty, active Thought Thread stage (8 dims), and real vitals (token budget remaining, sleep debt, surprise/curiosity EMAs). |
-| **Ensemble World Model (`K=3`)** | `app/brain/world_model.py` | Three residual MLPs predict `o_{t+1}` from `(o_t, action)` plus a learned reward head. Computes **real Surprise (MSE)** against what happened and **real Epistemic Uncertainty** (ensemble disagreement). Trains online via Adam on every turn and saves to `data/neural_mind.pt`. |
-| **Active Inference + RL Policy** | `app/brain/policy.py` | Plans **3 steps ahead** (`a₁ → a₂ → a₃`) over 6 actions (`listen_wait`, `read_world`, `consolidate_memory`, `reach_out`, `deep_think`, `sleep_replay`). Discounts imagined steps by ensemble disagreement and truncates rollouts when uncertainty spikes. Blends Expected Free Energy (`EFE`) with an online Actor-Critic (`A2C`) policy and performs **Dreamer-style imagination training** during sleep. |
-| **World-Model Health Metrics** | `app/brain/policy.py` | Honest functional checks instead of vibes: **Action Sensitivity**, **Sensitivity SNR**, **Imagined Gain**, and **Real Gain (A/B vs. random probe ticks)**. |
+| **Sensory Encoder (`R^56`)** | `app/brain/encoder.py` | Encodes text via **real dense semantic embeddings** (`gemini-embedding-001` Johnson–Lindenstrauss projected to `R^32`, with offline hash fallback), cyclical local time, silence duration, semantic novelty, active Thought Thread stage (8 dims), and real vitals (token budget remaining, sleep debt, surprise/curiosity EMAs). |
+| **Ensemble World Model (`K=3`)** | `app/brain/world_model.py` | Three residual MLPs predict `o_{t+1}` from `(o_t, action)` plus a learned reward head. Computes **real idea-level Surprise (MSE)** against what happened and **real Epistemic Uncertainty** (ensemble disagreement). Trains online via Adam on every turn and saves to `data/neural_mind.pt`. |
+| **Active Inference + RL Policy** | `app/brain/policy.py` | Plans **3 steps ahead** (`a₁ → a₂ → a₃`) over 6 actions (`listen_wait`, `read_world`, `consolidate_memory`, `reach_out`, `deep_think`, `sleep_replay`). Discounts imagined steps by ensemble disagreement, truncates when unsure, performs **Dreamer imagination training** during sleep, and learns from **real human engagement feedback** (`Good (SFT)` / `Robotic (DPO)` / proactive replies). |
+| **World-Model Health Metrics** | `app/brain/policy.py` | Honest functional checks instead of vibes: **Action Sensitivity**, **Sensitivity SNR**, **Imagined Gain**, **Real Gain (A/B vs. random probe ticks)**, and **Human RL** reward tracking. |
 | **Thought Threads** | `app/threads.py` | Persistent open questions moving through explicit stages (`open → researched → hypothesized → critiqued → resolved`). Resolving a thread writes a conclusion to memory and can supersede older beliefs. |
 | **Real Digital Environment** | `app/environment.py` | Grounds Nora in actual local time, uptime, `data/journal.md`, and real targeted Wikipedia search on her active question — forbidding hallucinated physical rooms or windows. |
-| **Temporal Memory Graph** | `app/memory.py` | Default `local_graph` (SQLite, zero Docker): Episodes → Entities → Temporal Edges (`valid_at` / `invalid_at`) with automatic superseding of changed facts. Includes `GraphitiMemoryAdapter` for upgrading to [`getzep/graphiti`](https://github.com/getzep/graphiti) (Neo4j / FalkorDB). |
-| **Dataset Collector** | `app/dataset.py` | One-click `Good (SFT)` and `Robotic → Fix (DPO)` buttons in the chat UI export `data/training/sft.jsonl` and `data/training/dpo.jsonl`. |
+| **Temporal Memory Graph** | `app/memory.py` | Supports **real [`getzep/graphiti`](https://github.com/getzep/graphiti) v1.0+** out of the box with embedded **`RelateDriver` (zero Docker, zero cloud)** or Neo4j AuraDB + Gemini LLM/Embeddings/Reranker, plus a zero-dependency `local_graph` SQLite fallback with dense cosine + 1-hop traversal. |
+| **Smart DPO & Dataset Collector** | `app/dataset.py` | Clicking `Robotic → Fix (DPO)` immediately **distills a reusable Style Lesson** (applied on the very next reply + stored in memory), updates the RL policy negatively, AND saves the `(chosen, rejected)` pair for `data/training/dpo.jsonl`. |
 | **Runpod QLoRA / DPO Trainer** | `training/train_qlora.py` | Ready-to-run 4-bit QLoRA SFT & DPO training script for a temporary 24 GB GPU Pod (e.g. `Qwen2.5-7B-Instruct`). |
 
 ---
@@ -96,11 +96,17 @@ Open **http://localhost:8000**.
 
 ---
 
-## Upgrading to Real `getzep/graphiti` (Optional)
+## Using Real `getzep/graphiti` (Zero Docker!)
 
-1. Spin up a free Neo4j AuraDB Free or FalkorDB Cloud instance.
-2. Uncomment `graphiti-core` in `requirements.txt` and install it.
-3. Set `MEMORY_BACKEND=graphiti`, `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` in `.env`.
+`graphiti-core[google-genai,relate]` is included in `requirements.txt` and uses Graphiti's embedded **`RelateDriver`** (`data/graphiti_relate.db`) — real entity resolution, temporal edge invalidation, and vector + graph search locally with zero Docker:
+
+```env
+MEMORY_BACKEND=graphiti
+GRAPHITI_DRIVER=relate
+EMBEDDING_MODEL=gemini-embedding-001
+```
+
+To use **Neo4j / AuraDB Free** instead, set `GRAPHITI_DRIVER=neo4j`, `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD`.
 
 ## Training Your Own 7B Voice Adapter on Runpod (Optional)
 

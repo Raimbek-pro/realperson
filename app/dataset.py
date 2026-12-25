@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 
 class DatasetStore:
-    """Collects live turns and DPO (chosen vs rejected) feedback for Runpod QLoRA/DPO training."""
+    """Collects live turns, DPO (chosen vs rejected) pairs, and immediately distilled Style Lessons."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -30,23 +30,76 @@ class DatasetStore:
                     user_message TEXT NOT NULL,
                     assistant_reply TEXT NOT NULL,
                     rating TEXT DEFAULT '',
-                    ideal_reply TEXT DEFAULT ''
+                    ideal_reply TEXT DEFAULT '',
+                    action_idx INTEGER DEFAULT 0,
+                    obs_json TEXT DEFAULT ''
+                )
+                """
+            )
+            # Safe migration for existing databases
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(turns)").fetchall()}
+            if "action_idx" not in cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN action_idx INTEGER DEFAULT 0")
+            if "obs_json" not in cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN obs_json TEXT DEFAULT ''")
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS style_lessons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    turn_id INTEGER NOT NULL,
+                    user_message TEXT NOT NULL,
+                    rejected_reply TEXT NOT NULL,
+                    chosen_reply TEXT NOT NULL,
+                    lesson TEXT NOT NULL,
+                    avoid TEXT DEFAULT ''
                 )
                 """
             )
 
     def record_turn(
-        self, source: str, system_prompt: str, user_message: str, assistant_reply: str
+        self,
+        source: str,
+        system_prompt: str,
+        user_message: str,
+        assistant_reply: str,
+        action_idx: int = 0,
+        obs: Optional[list[float]] = None,
     ) -> int:
+        obs_json = json.dumps(obs) if obs is not None else ""
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO turns (ts, source, system_prompt, user_message, assistant_reply)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO turns (ts, source, system_prompt, user_message, assistant_reply, action_idx, obs_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (time.time(), source, system_prompt, user_message, assistant_reply),
+                (time.time(), source, system_prompt, user_message, assistant_reply, int(action_idx), obs_json),
             )
             return int(cur.lastrowid)
+
+    def get_turn(self, turn_id: int) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT id, ts, source, user_message, assistant_reply, rating, ideal_reply, action_idx, obs_json
+                FROM turns WHERE id = ?
+                """,
+                (turn_id,),
+            ).fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0],
+            "ts": r[1],
+            "source": r[2],
+            "user_message": r[3],
+            "assistant_reply": r[4],
+            "rating": r[5],
+            "ideal_reply": r[6],
+            "action_idx": int(r[7] or 0),
+            "obs": json.loads(r[8]) if r[8] else None,
+        }
 
     def rate_turn(self, turn_id: int, rating: str, ideal_reply: str = "") -> bool:
         with self._connect() as conn:
@@ -55,6 +108,63 @@ class DatasetStore:
                 (rating, ideal_reply.strip(), turn_id),
             )
             return cur.rowcount > 0
+
+    def add_style_lesson(
+        self,
+        turn_id: int,
+        user_message: str,
+        rejected_reply: str,
+        chosen_reply: str,
+        lesson: str,
+        avoid: str = "",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO style_lessons (ts, turn_id, user_message, rejected_reply, chosen_reply, lesson, avoid)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (time.time(), turn_id, user_message, rejected_reply, chosen_reply, lesson.strip(), avoid.strip()),
+            )
+            return int(cur.lastrowid)
+
+    def active_style_lessons(self, limit: int = 6) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts, turn_id, user_message, rejected_reply, chosen_reply, lesson, avoid
+                FROM style_lessons ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "ts": r[1],
+                "turn_id": r[2],
+                "user_message": r[3],
+                "rejected_reply": r[4],
+                "chosen_reply": r[5],
+                "lesson": r[6],
+                "avoid": r[7],
+            }
+            for r in rows
+        ]
+
+    def last_message_source(self) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT id, ts, source, action_idx, obs_json FROM turns ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0],
+            "ts": r[1],
+            "source": r[2],
+            "action_idx": int(r[3] or 0),
+            "obs": json.loads(r[4]) if r[4] else None,
+        }
 
     def recent_messages(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -88,7 +198,8 @@ class DatasetStore:
             dpo = conn.execute(
                 "SELECT COUNT(*) FROM turns WHERE rating = 'robotic' AND ideal_reply != ''"
             ).fetchone()[0]
-        return {"total_turns": total, "sft_ready": sft, "dpo_ready": dpo}
+            lessons = conn.execute("SELECT COUNT(*) FROM style_lessons").fetchone()[0]
+        return {"total_turns": total, "sft_ready": sft, "dpo_ready": dpo, "style_lessons": lessons}
 
     def export_jsonl(self, out_dir: Path) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)

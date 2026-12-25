@@ -94,6 +94,7 @@
     <div class="brand">
       <span id="personaName">Nora</span>
       <span class="pill" id="modeBadge">loading...</span>
+      <span class="pill" id="embedBadge">hash</span>
       <span class="pill" id="memBadge">local_graph</span>
       <span class="pill" id="datasetBadge">SFT: 0 · DPO: 0</span>
     </div>
@@ -133,6 +134,11 @@
       </div>
 
       <div class="card">
+        <h3>Learned Style Lessons (Smart DPO) <span id="lessonCount" style="text-transform:none;"></span></h3>
+        <div class="list" id="lessonsBox"></div>
+      </div>
+
+      <div class="card">
         <h3>Autonomous Action Stream</h3>
         <div class="list" id="ticksBox"></div>
       </div>
@@ -169,13 +175,15 @@
 
       document.getElementById("personaName").textContent = data.persona.name || "Nora";
       document.getElementById("modeBadge").textContent = `${data.llm_mode} · ${data.llm_model}`;
-      document.getElementById("memBadge").textContent = data.memory_backend;
+      document.getElementById("embedBadge").textContent = `emb: ${data.neural.embedding_mode || "hash"}`;
+      document.getElementById("memBadge").textContent = data.memory.backend || data.memory_backend;
       document.getElementById("datasetBadge").textContent =
-        `SFT: ${data.dataset_stats.sft_ready} · DPO: ${data.dataset_stats.dpo_ready}`;
+        `SFT: ${data.dataset_stats.sft_ready} · DPO: ${data.dataset_stats.dpo_ready} · Lessons: ${data.dataset_stats.style_lessons || 0}`;
 
       renderNeural(data.neural);
       renderHealth(data.neural);
       renderThreads(data.threads || []);
+      renderLessons(data.style_lessons || []);
       renderTicks(data.ticks);
       renderJournal(data.journal || []);
       renderMemory(data.memory);
@@ -221,7 +229,7 @@
         <div class="metric"><div class="k">Real Gain (A/B)</div><div class="v">${realGain}</div></div>
         <div class="metric"><div class="k">Imagined Gain</div><div class="v">${(h.imagined_gain || 0).toFixed(3)}</div></div>
         <div class="metric"><div class="k">Dream Updates</div><div class="v">${n.dream_updates || 0}</div></div>
-        <div class="metric"><div class="k">Actor Weight</div><div class="v">${(n.actor_weight || 0).toFixed(2)}</div></div>
+        <div class="metric"><div class="k">Human RL</div><div class="v">${n.human_feedback_updates || 0} (${(n.human_reward_ema || 0).toFixed(2)})</div></div>
       `;
       const lp = n.last_plan || {};
       document.getElementById("planBox").innerHTML = lp.trajectory
@@ -257,6 +265,20 @@
             ${lines.join("")}
           </div>`;
       }).join("");
+    }
+
+    function renderLessons(lessons) {
+      document.getElementById("lessonCount").textContent = `${lessons.length} active`;
+      const box = document.getElementById("lessonsBox");
+      if (!lessons.length) {
+        box.innerHTML = `<div class="item" style="color:var(--muted)">No style lessons yet. Click "Robotic → Fix (DPO)" on any reply to teach Nora immediately.</div>`;
+        return;
+      }
+      box.innerHTML = lessons.map(l => `
+        <div class="item">
+          <span class="action-badge">LESSON</span> ${escapeHtml(l.lesson)}
+          ${l.avoid ? `<div style="color:var(--muted);margin-top:3px">avoid: ${escapeHtml(l.avoid)}</div>` : ""}
+        </div>`).join("");
     }
 
     function renderTicks(ticks) {
@@ -359,24 +381,27 @@
     }
 
     async function markGood(turnId) {
-      await fetch("/api/feedback", {
+      const res = await fetch("/api/feedback", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({turn_id: turnId, rating: "good"})
       });
-      showToast("Saved as SFT example");
+      const data = await res.json();
+      showToast(`Saved SFT + boosted RL policy (+${data.rl_update ? data.rl_update.reward_delta : "0.6"})`);
       await refreshState();
     }
 
     async function markRobotic(turnId) {
-      const ideal = prompt("How SHOULD she have replied instead? (Saved as chosen vs rejected DPO pair)");
+      const ideal = prompt("How SHOULD she have replied (or what should she change)?\nShe will immediately distill a style lesson, update her RL policy, AND save a DPO pair:");
       if (!ideal || !ideal.trim()) return;
-      await fetch("/api/feedback", {
+      const res = await fetch("/api/feedback", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({turn_id: turnId, rating: "robotic", ideal_reply: ideal.trim()})
       });
-      showToast("Saved DPO preference pair");
+      const data = await res.json();
+      const lessonMsg = data.lesson ? ` · Learned: ${data.lesson.lesson}` : "";
+      showToast(`DPO saved + RL updated${lessonMsg}`);
       await refreshState();
     }
 

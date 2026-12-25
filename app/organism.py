@@ -27,11 +27,12 @@ from app.threads import ThreadStore
 class Organism:
     """Agentic World-Model Organism.
 
-    - Neural mind: ensemble world model + multi-step Active Inference planning + A2C + dreaming
+    - Neural mind: real dense semantic embeddings -> ensemble world model -> 3-step Active Inference
+      planning -> A2C RL policy trained on intrinsic + human engagement rewards + Dreamer sleep
     - Procedural world: persistent Thought Threads (open -> researched -> hypothesized -> critiqued -> resolved)
-    - Temporal Knowledge Graph (local_graph or getzep/graphiti) with belief revision
-    - Real digital environment (clock, journal, Wikipedia research, real token budget)
-    - Language cortex (LLM) only turns state and chosen actions into words
+    - Temporal Knowledge Graph: real getzep/graphiti (embedded RelateDriver or Neo4j) or local_graph
+    - Smart DPO: distills immediate behavioral Style Lessons from every user correction
+    - Language cortex (LLM): translates internal state, style lessons, and memory into natural speech
     """
 
     def __init__(self, settings: Settings):
@@ -71,7 +72,15 @@ class Organism:
     def _init_memory(self, settings: Settings) -> BaseTemporalMemory:
         if settings.memory_backend == "graphiti":
             return GraphitiMemoryAdapter(
-                uri=settings.neo4j_uri, user=settings.neo4j_user, password=settings.neo4j_password
+                data_dir=self.data_dir,
+                api_key=settings.llm_api_key,
+                llm_model=settings.llm_model,
+                embedding_model=settings.embedding_model,
+                driver_kind=settings.graphiti_driver,
+                group_id=settings.graphiti_group_id,
+                neo4j_uri=settings.neo4j_uri,
+                neo4j_user=settings.neo4j_user,
+                neo4j_password=settings.neo4j_password,
             )
         return LocalTemporalGraph(self.data_dir / "memory.db")
 
@@ -131,8 +140,10 @@ class Organism:
                 )
 
         if self.mind.last_obs is None:
+            seed_text = self.persona.get("core_identity", "waking up")
+            seed_emb = await self.llm.embed(seed_text)
             self.mind.observe_and_learn(
-                text=self.persona.get("core_identity", "waking up"),
+                text=seed_text,
                 action_idx=ACTION_TO_IDX["listen_wait"],
                 elapsed_since_user_s=0.0,
                 uptime_s=0.0,
@@ -140,6 +151,7 @@ class Organism:
                 memory_pressure=0.0,
                 token_cost=0,
                 procedural=self.threads.features(),
+                semantic_embedding=seed_emb,
             )
 
     # ------------------------------------------------------------------ prompt
@@ -170,6 +182,19 @@ class Organism:
         for t in resolved:
             lines.append(f"- Most recent conclusion (\"{t['question']}\"): {t['conclusion']}")
         return "\n".join(lines) + "\n"
+
+    def _style_lessons_block(self) -> str:
+        lessons = self.dataset_store.active_style_lessons(limit=5)
+        if not lessons:
+            return ""
+        lines = ["Direct style lessons learned from the user's corrections (FOLLOW THESE IMMEDIATELY):"]
+        for item in lessons:
+            avoid = f" (Avoid: {item['avoid']})" if item.get("avoid") else ""
+            lines.append(f"- {item['lesson']}{avoid}")
+        lines.append("Recent preference examples:")
+        for item in lessons[:2]:
+            lines.append(f"  - Prefer: \"{item['chosen_reply'][:120]}\" | Avoid: \"{item['rejected_reply'][:100]}\"")
+        return "\n".join(lines) + "\n\n"
 
     def _build_system_prompt(
         self,
@@ -203,15 +228,17 @@ class Organism:
         return (
             f"You are {self.name}. {self.persona.get('core_identity', '')}\n\n"
             f"Voice rules:\n{rules}\n\n"
+            f"{self._style_lessons_block()}"
             f"{env_block}\n"
             f"{self._thread_block()}\n"
             f"Real Neural World-Model Telemetry (your actual cognitive state — let it color your tone; don't recite numbers unless asked):\n"
             f"- Current mood: {tel['state_label']}\n"
+            f"- Semantic sensor: {tel['embedding_mode']} embeddings\n"
             f"- Prediction surprise (MSE): {surprise:.4f} (EMA {tel['surprise_ema']:.4f})\n"
             f"- Epistemic curiosity (ensemble disagreement): {epistemic:.5f}\n"
             f"- Real compute budget remaining: {tel['budget_remaining'] * 100:.1f}%\n"
             f"{plan_line}"
-            f"- World-model gradient updates lived: {tel['wm_updates']} (dreamed policy updates: {tel['dream_updates']})\n\n"
+            f"- World-model updates: {tel['wm_updates']} (dreamed: {tel['dream_updates']}, human RL: {tel['human_feedback_updates']})\n\n"
             f"Active memories:\n{active_block}"
             f"{hist_block}\n"
         )
@@ -228,7 +255,9 @@ class Organism:
             line = line.strip().strip("\"'`*-• ").strip()
             line = re.sub(r"^(question|open question|q)\s*[:\-]\s*", "", line, flags=re.I).strip("\"' ")
             if len(line) >= 8:
-                line = line[:220]
+                if len(line) > 320:
+                    # Trim cleanly at a word boundary instead of chopping mid-word
+                    line = line[:320].rsplit(" ", 1)[0].rstrip(" ,;:-")
                 return line if line.endswith("?") else line.rstrip(".!") + "?"
         return ""
 
@@ -238,12 +267,12 @@ class Organism:
         if trigger_text:
             prompt = (
                 f"[AUTONOMOUS_ACTION: spawn_question] The user's message just surprised your world model: \"{trigger_text}\". "
-                "Form ONE specific open question it makes you genuinely want to work out over time. Reply with only the question."
+                "Form ONE concise open question (under 25 words) it makes you genuinely want to work out over time. Reply with only the question."
             )
         else:
             prompt = (
                 "[AUTONOMOUS_ACTION: spawn_question] Look at what has actually surprised you recently (journal, readings, "
-                "memories, conversations above). Form ONE specific open question you genuinely want to work out over the "
+                "memories, conversations above). Form ONE concise open question (under 25 words) you genuinely want to work out over the "
                 "next few hours. Reply with only the question."
             )
         question = self._clean_question(await self._think(system_prompt, prompt, out, temperature=0.8))
@@ -258,8 +287,10 @@ class Organism:
         return out
 
     async def _conclude_thread(self, thread: dict[str, Any], system_prompt: str, out: dict[str, Any]) -> dict[str, Any]:
-        related = await self.memory.search(thread["question"], limit=8)
-        candidates = [f for f in related if f.invalid_at is None and f.subject == self.name][:4]
+        q_emb = await self.llm.embed(thread["question"])
+        related = await self.memory.search(thread["question"], limit=8, query_embedding=q_emb)
+        # Allow belief revision on both local_graph (subject==Nora) and Graphiti (facts mentioning Nora/belief)
+        candidates = [f for f in related if f.invalid_at is None][:4]
         cand_block = "\n".join(f"[{i + 1}] {f.fact_text}" for i, f in enumerate(candidates)) or "(none)"
         prompt = (
             f"[AUTONOMOUS_ACTION: conclude] Question: \"{thread['question']}\"\n"
@@ -301,8 +332,6 @@ class Organism:
 
     # ------------------------------------------------------------------ actions
     async def _execute_action(self, action: str, system_prompt: str) -> dict[str, Any]:
-        """Execute one action in her real environment. Thread state transitions are the 'physics'
-        of her procedural world, which the neural world model learns to predict."""
         out: dict[str, Any] = {"thought": "", "token_cost": 0, "facts": [], "salience": 0.45, "thread_event": None}
         active = self.threads.active()
         real_web = self.settings.llm_mode == "openai_compat"
@@ -394,7 +423,6 @@ class Organism:
                     out["salience"] = 0.65
                     append_journal(self.data_dir, f"thread#{active['id']}:read:{item['title']}", text)
                 else:
-                    # Honest failure: no source -> no stage advance, just note what's missing
                     text = await self._think(
                         system_prompt,
                         f"[AUTONOMOUS_ACTION: research_thread] You tried to research \"{active['question']}\" but couldn't "
@@ -473,6 +501,24 @@ class Organism:
             uptime = max(0.0, time.time() - self.started_at)
             prev_ema = self.mind.surprise_ema
 
+            # Check if the user is engaging with a recent PROACTIVE (reach_out) message!
+            engagement_feedback = None
+            last_turn = self.dataset_store.last_message_source()
+            if (
+                last_turn
+                and last_turn["source"] == "proactive"
+                and len(user_text.strip()) >= 8
+                and (time.time() - last_turn["ts"]) < 3600.0
+            ):
+                engagement_feedback = self.mind.apply_human_feedback(
+                    reward_delta=0.45,
+                    action_idx=ACTION_TO_IDX["reach_out"],
+                    obs_t=last_turn.get("obs"),
+                    label="proactive_engaged",
+                )
+
+            user_emb = await self.llm.embed(user_text)
+
             step = self.mind.observe_and_learn(
                 text=user_text,
                 action_idx=ACTION_TO_IDX["listen_wait"],
@@ -484,10 +530,14 @@ class Organism:
                 is_user_event=True,
                 procedural=self.threads.features(),
                 decision_mode="user_event",
+                semantic_embedding=user_emb,
+                human_reward_bonus=0.15 if len(user_text.strip()) >= 20 else 0.0,
             )
             self.last_user_ts = time.time()
 
-            recalled = await self.memory.search(user_text, limit=6, include_invalidated=True)
+            recalled = await self.memory.search(
+                user_text, limit=6, include_invalidated=True, query_embedding=user_emb
+            )
             active_facts = [f.fact_text for f in recalled if f.invalid_at is None][:5]
             hist_facts = [f.fact_text for f in recalled if f.invalid_at is not None][:2]
             system_prompt = self._build_system_prompt(active_facts, hist_facts, neural_step=step)
@@ -505,18 +555,32 @@ class Organism:
             self.mind.record_token_spend(max(40, (len(system_prompt) + len(user_text) + len(reply)) // 4))
 
             turn_id = self.dataset_store.record_turn(
-                source="chat", system_prompt=system_prompt, user_message=user_text, assistant_reply=reply
+                source="chat",
+                system_prompt=system_prompt,
+                user_message=user_text,
+                assistant_reply=reply,
+                action_idx=ACTION_TO_IDX["listen_wait"],
+                obs=step["obs"],
             )
 
             salience = min(0.98, max(0.45, 0.50 + step["surprise"] * 2.5))
-            llm_facts = await self.llm.extract_facts_json(user_text, role="user")
+            # For Graphiti, Graphiti handles its own entity/edge extraction; for local_graph, use LLM/heuristic
+            llm_facts = (
+                None
+                if self.settings.memory_backend == "graphiti"
+                else await self.llm.extract_facts_json(user_text, role="user")
+            )
             await self.memory.add_episode(
-                source="chat_user", content=user_text, role="user", salience=salience, extracted_facts=llm_facts
+                source="chat_user",
+                content=user_text,
+                role="user",
+                salience=salience,
+                extracted_facts=llm_facts,
+                embedding=user_emb,
             )
             await self.memory.add_episode(source="chat_assistant", content=reply, role="assistant", salience=0.55)
             self.episodes_since_sleep += 2
 
-            # A genuinely surprising message becomes one of her own open questions
             spawned = None
             if (
                 step["surprise"] > max(0.04, 1.5 * prev_ema)
@@ -534,15 +598,90 @@ class Organism:
                 "reply": reply,
                 "neural": self.mind.telemetry(),
                 "step": {k: v for k, v in step.items() if k != "obs"},
+                "engagement_feedback": engagement_feedback,
                 "spawned_thread": spawned,
                 "recalled_active": active_facts,
                 "recalled_historical": hist_facts,
             }
 
+    async def record_feedback(self, turn_id: int, rating: str, ideal_reply: str = "") -> dict[str, Any]:
+        """Smart SFT/DPO feedback:
+        1. Persists SFT / DPO pair for Runpod.
+        2. Feeds real human reward (+0.60 good / -0.55 robotic) directly into PyTorch RL policy.
+        3. On DPO corrections, immediately distills a Style Lesson so Nora adapts on the VERY NEXT reply!
+        """
+        await self.ensure_seeded()
+        async with self._lock:
+            turn = self.dataset_store.get_turn(turn_id)
+            if not turn:
+                raise KeyError("Turn not found")
+
+            self.dataset_store.rate_turn(turn_id, rating, ideal_reply)
+
+            action_idx = (
+                ACTION_TO_IDX["reach_out"]
+                if turn["source"] == "proactive"
+                else int(turn.get("action_idx", ACTION_TO_IDX["listen_wait"]))
+            )
+            reward_delta = 0.60 if rating == "good" else -0.55
+            rl_update = self.mind.apply_human_feedback(
+                reward_delta=reward_delta,
+                action_idx=action_idx,
+                obs_t=turn.get("obs"),
+                label=rating,
+            )
+
+            lesson_info = None
+            if rating == "robotic" and ideal_reply.strip():
+                distilled = await self.llm.distill_dpo_lesson(
+                    user_message=turn["user_message"],
+                    rejected_reply=turn["assistant_reply"],
+                    chosen_reply=ideal_reply.strip(),
+                )
+                lesson_id = self.dataset_store.add_style_lesson(
+                    turn_id=turn_id,
+                    user_message=turn["user_message"],
+                    rejected_reply=turn["assistant_reply"],
+                    chosen_reply=ideal_reply.strip(),
+                    lesson=distilled["lesson"],
+                    avoid=distilled.get("avoid", ""),
+                )
+                lesson_info = {"id": lesson_id, **distilled}
+
+                # Also store the learned preference inside her temporal memory graph & journal!
+                pref_text = f"User prefers Nora to follow this style rule: {distilled['lesson']}"
+                pref_emb = await self.llm.embed(pref_text)
+                await self.memory.add_episode(
+                    source="dpo_style_lesson",
+                    content=pref_text,
+                    role="user",
+                    salience=0.92,
+                    extracted_facts=[
+                        {
+                            "subject": self.name,
+                            "relation": "style_rule",
+                            "obj": distilled["lesson"][:80],
+                            "fact_text": f"{self.name} style lesson: {distilled['lesson']}",
+                            "salience": 0.92,
+                            "exclusive": False,
+                        }
+                    ],
+                    embedding=pref_emb,
+                )
+                append_journal(self.data_dir, "dpo_lesson", distilled["lesson"])
+
+            return {
+                "ok": True,
+                "rl_update": rl_update,
+                "lesson": lesson_info,
+                "dataset_stats": self.dataset_store.stats(),
+                "style_lessons": self.dataset_store.active_style_lessons(limit=6),
+            }
+
     async def run_thought_tick(
         self, simulated_elapsed_seconds: Optional[float] = None, force_action: Optional[str] = None
     ) -> dict[str, Any]:
-        """Autonomous tick: encode state (incl. thread stage) -> multi-step EFE + actor -> act -> learn."""
+        """Autonomous tick: encode state -> 3-step EFE + actor -> act -> learn with dense embeddings."""
         await self.ensure_seeded()
         async with self._lock:
             extra = float(simulated_elapsed_seconds or 0.0)
@@ -550,8 +689,12 @@ class Organism:
             uptime = max(0.0, time.time() - self.started_at + extra)
             self.threads.abandon_stale(12 * 3600)
 
+            active_t = self.threads.active()
+            pre_text = active_t["question"] if active_t else f"tick idle {int(elapsed_user)}s"
+            pre_emb = await self.llm.embed(pre_text)
+
             obs_pre, _, _ = self.mind.encoder.encode(
-                text=f"tick idle {int(elapsed_user)}s",
+                text=pre_text,
                 elapsed_since_user_s=elapsed_user,
                 uptime_s=uptime,
                 budget_remaining=self.mind.budget_remaining,
@@ -562,6 +705,7 @@ class Organism:
                 recent_semantic_vecs=self.mind.recent_semantic_vecs,
                 is_user_event=False,
                 procedural=self.threads.features(),
+                semantic_embedding=pre_emb,
             )
 
             decision = self.mind.select_action(obs_pre)
@@ -577,6 +721,7 @@ class Organism:
 
             out = await self._execute_action(action, system_prompt)
             thought = out["thought"]
+            thought_emb = await self.llm.embed(thought) if action != "listen_wait" else pre_emb
 
             step = self.mind.observe_and_learn(
                 text=thought,
@@ -590,6 +735,7 @@ class Organism:
                 procedural=self.threads.features(),
                 obs_before=obs_pre,
                 decision_mode=decision["mode"],
+                semantic_embedding=thought_emb,
             )
 
             log_state = DriveState(
@@ -601,19 +747,27 @@ class Organism:
             )
             self.drive_store.log_tick(action=action, thought=thought, state=log_state)
 
-            await self.memory.add_episode(
-                source=f"tick_{action}",
-                content=thought,
-                role="assistant",
-                salience=min(0.95, out["salience"] + step["surprise"] * 2.0),
-                extracted_facts=out["facts"],
-            )
-            self.episodes_since_sleep += 1
+            # Avoid spamming Graphiti LLM extraction on empty listen_wait ticks
+            if action != "listen_wait":
+                await self.memory.add_episode(
+                    source=f"tick_{action}",
+                    content=thought,
+                    role="assistant",
+                    salience=min(0.95, out["salience"] + step["surprise"] * 2.0),
+                    extracted_facts=out["facts"],
+                    embedding=thought_emb,
+                )
+                self.episodes_since_sleep += 1
 
             proactive_turn_id = None
             if action == "reach_out":
                 proactive_turn_id = self.dataset_store.record_turn(
-                    source="proactive", system_prompt=system_prompt, user_message="", assistant_reply=thought
+                    source="proactive",
+                    system_prompt=system_prompt,
+                    user_message="",
+                    assistant_reply=thought,
+                    action_idx=action_idx,
+                    obs=obs_pre,
                 )
 
             return {
@@ -677,9 +831,13 @@ class Organism:
             "persona": self.persona,
             "llm_mode": self.settings.llm_mode,
             "llm_model": self.settings.llm_model,
+            "embedding_model": self.settings.embedding_model,
             "memory_backend": self.settings.memory_backend,
+            "graphiti_driver": self.settings.graphiti_driver,
+            "background_loop_enabled": self.settings.enable_background_loop,
             "neural": self.mind.telemetry(),
             "threads": self.threads.recent(limit=8),
+            "style_lessons": self.dataset_store.active_style_lessons(limit=6),
             "memory": await self.memory.snapshot(),
             "ticks": self.drive_store.recent_ticks(limit=20),
             "journal": read_recent_journal(self.data_dir, limit=8),
@@ -703,6 +861,7 @@ class Organism:
             except asyncio.CancelledError:
                 pass
             self._bg_task = None
+        await self.memory.close()
 
     async def _heartbeat_loop(self) -> None:
         interval = max(15, int(self.settings.heartbeat_seconds))

@@ -82,10 +82,10 @@ async def sleep_cycle():
 async def feedback(req: FeedbackRequest):
     if req.rating not in ("good", "robotic"):
         raise HTTPException(status_code=400, detail="rating must be 'good' or 'robotic'")
-    ok = organism.dataset_store.rate_turn(req.turn_id, req.rating, req.ideal_reply)
-    if not ok:
+    try:
+        return await organism.record_feedback(req.turn_id, req.rating, req.ideal_reply)
+    except KeyError:
         raise HTTPException(status_code=404, detail="Turn not found")
-    return {"ok": True, "dataset_stats": organism.dataset_store.stats()}
 
 
 @app.post("/api/export")

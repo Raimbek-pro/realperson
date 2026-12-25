@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from collections import OrderedDict
+from typing import Any, Optional
 
 import httpx
 
@@ -10,21 +11,101 @@ from app.config import Settings
 
 
 class LLMClient:
-    """Unified brain client:
-    - `local_sim`: zero-cost built-in simulator so you can verify drives, ticks, memory & DPO locally.
-    - `openai_compat`: works with Ollama, OpenRouter, Gemini OpenAI-compat, OpenAI, or Runpod vLLM.
+    """Unified brain & embedding client:
+    - `local_sim`: zero-cost built-in simulator for offline verification & pytest.
+    - `openai_compat`: works with Gemini OpenAI-compat, OpenRouter, OpenAI, Ollama, or Runpod vLLM.
     """
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._embed_cache: OrderedDict[str, list[float]] = OrderedDict()
 
     async def chat(self, system_prompt: str, messages: list[dict[str, str]], temperature: float = 0.8) -> str:
         if self.settings.llm_mode == "openai_compat":
             return await self._openai_compat_chat(system_prompt, messages, temperature=temperature)
         return self._local_sim_reply(system_prompt, messages)
 
+    async def embed(self, text: str) -> Optional[list[float]]:
+        """Fetch a real dense semantic embedding (e.g. gemini-embedding-001) when in openai_compat mode."""
+        clean = text.strip()
+        if not clean or self.settings.llm_mode != "openai_compat" or not self.settings.embedding_model:
+            return None
+
+        key = clean[:1500]
+        if key in self._embed_cache:
+            self._embed_cache.move_to_end(key)
+            return self._embed_cache[key]
+
+        url = self.settings.llm_base_url.rstrip("/") + "/embeddings"
+        headers = {"Content-Type": "application/json"}
+        if self.settings.llm_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={"model": self.settings.embedding_model, "input": key},
+                )
+                resp.raise_for_status()
+                vec = resp.json()["data"][0]["embedding"]
+                if isinstance(vec, list) and vec:
+                    self._embed_cache[key] = [float(x) for x in vec]
+                    if len(self._embed_cache) > 512:
+                        self._embed_cache.popitem(last=False)
+                    return self._embed_cache[key]
+        except Exception:
+            return None
+        return None
+
+    async def distill_dpo_lesson(
+        self, user_message: str, rejected_reply: str, chosen_reply: str
+    ) -> dict[str, str]:
+        """Extract a clear, reusable behavioral/voice lesson from a user's DPO correction.
+
+        So Nora immediately understands *why* the user preferred `chosen_reply` over `rejected_reply`,
+        instead of waiting for offline Runpod LoRA training.
+        """
+        if self.settings.llm_mode != "openai_compat":
+            short_hint = "Keep replies tighter and more direct" if len(chosen_reply) < len(rejected_reply) else "Match the user's suggested phrasing and tone"
+            return {
+                "lesson": f"{short_hint} — e.g. respond like: '{chosen_reply[:90]}'",
+                "avoid": rejected_reply[:70],
+            }
+
+        prompt = (
+            "The user corrected how an AI persona named Nora replied. "
+            "Compare the REJECTED reply with the user's CHOSEN reply (or suggestion) and distill ONE crisp, "
+            "actionable style/behavior rule Nora should immediately follow from now on.\n"
+            "Return ONLY valid JSON with keys:\n"
+            '  "lesson": string (max 150 chars, concrete rule starting with a verb),\n'
+            '  "avoid": string (max 80 chars, specific habit or phrasing to stop doing).'
+        )
+        body = (
+            f"User said: {user_message or '(proactive message)'}\n"
+            f"REJECTED reply: {rejected_reply}\n"
+            f"CHOSEN / user suggestion: {chosen_reply}"
+        )
+        try:
+            raw = await self._openai_compat_chat(prompt, [{"role": "user", "content": body}], temperature=0.2)
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if match:
+                data = json.loads(match.group(0))
+                lesson = str(data.get("lesson", "")).strip()
+                avoid = str(data.get("avoid", "")).strip()
+                if lesson:
+                    return {"lesson": lesson[:180], "avoid": avoid[:100]}
+        except Exception:
+            pass
+
+        return {
+            "lesson": f"Prefer style like: '{chosen_reply[:110]}' instead of generic/robotic phrasing.",
+            "avoid": rejected_reply[:80],
+        }
+
     async def extract_facts_json(self, text: str, role: str) -> list[dict[str, Any]] | None:
-        """When using a real LLM, ask it for structured temporal facts (subject, relation, obj, fact_text)."""
+        """When using a real LLM on local_graph, extract structured temporal facts."""
         if self.settings.llm_mode != "openai_compat":
             return None
         prompt = (
@@ -68,7 +149,6 @@ class LLMClient:
         mood_match = re.search(r"Current mood:\s*([^\n]+)", system_prompt)
         mood = mood_match.group(1).strip() if mood_match else "calm"
 
-        # Pull first recalled memory line if present
         mem_match = re.search(r"Active memories:\n- ([^\n]+)", system_prompt)
         top_mem = mem_match.group(1).strip() if mem_match else ""
 
